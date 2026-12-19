@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pocket 3 Studio — Unified Creative Workspace</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- 1. TOP BAR -->
+    <header class="top-bar">
+      <div class="top-left">
+        <span class="brand-mark">APΩ</span>
+        <span class="brand-title">Pocket 3 Studio</span>
+        <span id="project-name" class="project-pill">Pocket 3 Studio — Saigon Vlog</span>
+      </div>
+
+      <div class="top-center">
+        <div class="segmented-control" id="viewport-switcher">
+          <button data-cap="workspace.switch_viewport" data-mode="camera" class="seg-btn active">Camera Preview</button>
+          <button data-cap="workspace.switch_viewport" data-mode="editing" class="seg-btn">Editing Preview</button>
+          <button data-cap="workspace.switch_viewport" data-mode="livestream" class="seg-btn">Livestream</button>
+        </div>
+      </div>
+
+      <div class="top-right">
+        <button id="btn-camera-connect" class="status-pill connected">● DJI Osmo Pocket 3</button>
+        <span id="rec-indicator" class="rec-pill hidden">● REC 00:00</span>
+        <button id="btn-open-capabilities" class="btn-secondary">Capabilities (<span id="cap-count">0</span>)</button>
+        <button id="btn-top-export" class="btn-primary">Export</button>
+        <button id="btn-emergency-stop" class="btn-record" title="Emergency Stop All Motion (Space)">STOP</button>
+      </div>
+    </header>
+
+    <!-- MAIN WORKSPACE -->
+    <main class="workspace-grid">
+      <!-- 2. LEFT TOOLBAR & PANEL -->
+      <aside class="left-area">
+        <nav class="left-toolbar" id="left-toolbar">
+          <button data-tab="media" class="tool-tab active">Media</button>
+          <button data-tab="edit" class="tool-tab">Edit</button>
+          <button data-tab="effects" class="tool-tab">Effects</button>
+          <button data-tab="audio" class="tool-tab">Audio</button>
+          <button data-tab="text" class="tool-tab">Text</button>
+          <button data-tab="color" class="tool-tab">Color</button>
+        </nav>
+        <section class="left-panel" id="left-panel">
+          <!-- Populated dynamically by active tab -->
+        </section>
+      </aside>
+
+      <!-- 3. CENTER VIEWPORT + 4. CAMERA CONTROL AREA -->
+      <section class="center-area">
+        <div class="viewport-header">
+          <span id="viewport-label" class="muted">LIVE VIEW · 4K 60fps · 1.0x</span>
+          <div class="viewport-actions">
+            <button id="btn-toggle-grid" class="btn-xs">Grid</button>
+          </div>
+        </div>
+
+        <div class="viewport-frame">
+          <canvas id="studio-canvas" width="960" height="540"></canvas>
+          <div id="viewport-hud" class="viewport-hud"></div>
+        </div>
+
+        <!-- 4. CAMERA CONTROL AREA -->
+        <div class="camera-controls" id="camera-controls">
+          <div class="ctrl-group">
+            <div class="ctrl-title">Camera Operation</div>
+            <div class="ctrl-row">
+              <button id="btn-mode-photo" class="btn-sm">Photo</button>
+              <button id="btn-mode-video" class="btn-sm active">Video</button>
+              <button id="btn-record" class="btn-record">● Record</button>
+              <button id="btn-snapshot" class="btn-sm">Snapshot</button>
+              <button id="btn-gimbal-recenter" class="btn-sm">Recenter Gimbal</button>
+              <select id="sel-gimbal-mode" class="select-sm">
+                <option value="Follow">Gimbal: Follow</option>
+                <option value="Tilt Locked">Gimbal: Tilt Locked</option>
+                <option value="FPV">Gimbal: FPV</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label>Zoom <input id="rng-zoom" type="range" min="1" max="4" step="0.1" value="1" /></label>
+              <span id="val-zoom" class="val-badge">1.0x</span>
+              <button id="btn-joy-left" class="btn-xs">◀ Pan</button>
+              <button id="btn-joy-right" class="btn-xs">Pan ▶</button>
+              <button id="btn-joy-up" class="btn-xs">▲ Tilt</button>
+              <button id="btn-joy-down" class="btn-xs">Tilt ▼</button>
+            </div>
+          </div>
+
+          <div class="ctrl-group">
+            <div class="ctrl-title">Exposure &amp; Live Image</div>
+            <div class="ctrl-row">
+              <label>ISO
+                <select id="sel-iso" class="select-sm">
+                  <option value="100">100</option>
+                  <option value="200">200</option>
+                  <option value="400" selected>400</option>
+                  <option value="800">800</option>
+                  <option value="1600">1600</option>
+                </select>
+              </label>
+              <label>EV <input id="rng-ev" type="range" min="-2" max="2" step="0.3" value="0" /></label>
+              <span id="val-ev" class="val-badge">0.0</span>
+              <label>WB (K) <input id="rng-kelvin" type="range" min="2800" max="7500" step="100" value="5600" /></label>
+              <span id="val-kelvin" class="val-badge">5600K</span>
+            </div>
+            <div class="ctrl-row">
+              <label>Smooth <input id="rng-smooth" type="range" min="0" max="100" value="35" /></label>
+              <label>Brighten <input id="rng-brighten" type="range" min="0" max="100" value="20" /></label>
+              <label>Sharpness <input id="rng-sharpness" type="range" min="0" max="100" value="10" /></label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. RIGHT INSPECTOR & 7. CHAT PANEL -->
+      <aside class="right-area">
+        <div class="right-tabs">
+          <button id="tab-inspector" class="r-tab active">Inspector</button>
+          <button id="tab-trace" class="r-tab">API Trace</button>
+          <button id="tab-chat" class="r-tab">Assistant</button>
+        </div>
+        <div id="right-content" class="right-content">
+          <!-- Contextual Inspector / API Trace / Chat -->
+        </div>
+      </aside>
+    </main>
+
+    <!-- 6. BOTTOM TIMELINE -->
+    <footer class="timeline-area">
+      <div class="timeline-bar">
+        <span class="ctrl-title">Timeline</span>
+        <div class="timeline-actions">
+          <button id="btn-tl-split" class="btn-xs">Split</button>
+          <button id="btn-tl-delete" class="btn-xs danger">Delete</button>
+        </div>
+      </div>
+      <div id="timeline-tracks" class="timeline-tracks"></div>
+    </footer>
+  </div>
+
+  <!-- CAPABILITY REGISTRY MODAL -->
+  <div id="cap-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Capability Registry (Agent &amp; UI Surface)</h3>
+        <button id="btn-close-cap-modal" class="btn-xs">Close</button>
+      </div>
+      <div id="cap-list" class="cap-list"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

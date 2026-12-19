@@ -1,0 +1,11 @@
+{
+  "name": "pocket-3-studio",
+  "version": "1.0.0",
+  "description": "Pocket 3 Studio — Unified Camera Control, Live Editing, Post-production & Agent-ready Capability Surface",
+  "main": "server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/api.test.mjs"
+  }
+}

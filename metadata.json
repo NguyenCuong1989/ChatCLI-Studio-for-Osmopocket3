@@ -1,0 +1,6 @@
+{
+  "name": "ChatCLI-Studio",
+  "description": "Minimalist multi-domain ChatCLI-Studio client template featuring Osmo Pocket 3 live camera control, 3D gimbal preview, timeline post-production, capability registry, and command assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

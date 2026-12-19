@@ -1,0 +1,1967 @@
+CHAT-CLI — ARCHITECTURE SPECIFICATION
+Version: CONSOLIDATED / IMPLEMENTATION BASELINE (FIXED)
+
+============================================================
+PHẦN A — TREE KIẾN TRÚC CHAT-CLI
+============================================================
+
+chat-cli/                                      [S: SYSTEM]
+│
+│  S = (C, SV, WEB, CLI)
+│  σ = persistent state
+│  I = (session_id, client_request_id, content, attachments, metadata)
+│  O = (turn_id, response, execution_results, terminal_state)
+│  F_CHATCLI : I × σ → O × σ' ⊎ E_SYSTEM
+│
+├─ packages/core/                              [C: CORE RUNTIME, NO UI]
+│  │
+│  │  C = (ORCH, LLM, TOOLS, EVENTS, STORE, ATTACHMENTS)
+│  │  LLM, TOOLS, EVENTS, STORE, ATTACHMENTS là năm module
+│  │  độc lập, cùng cấp dưới packages/core/.
+│  │
+│  │  CORE PUBLIC API (cửa duy nhất cho Server và CLI):
+│  │  C.runTurn(I, options)            → Promise<TurnHandle> ⊎ E_CORE
+│  │  C.getTurn(turn_id)              → Promise<TurnResult> ⊎ E_CORE
+│  │  C.abortTurn(turn_id)            → Promise<AbortResult> ⊎ E_CORE
+│  │  C.subscribeEvents(session_id, from_seq) → AsyncIterable<Event>
+│  │  C.listSessions()                → Promise<SessionDTO[]> ⊎ E_CORE
+│  │  C.createSession(metadata)       → Promise<SessionDTO> ⊎ E_CORE
+│  │  C.getSettingsPublic()           → Promise<SettingsPublic> ⊎ E_CORE
+│  │  C.saveSettings(SettingsWriteDTO)→ Promise<SettingsPublic> ⊎ E_CORE
+│  │  C.uploadAttachment(binary, meta)→ Promise<AttachmentDTO> ⊎ E_CORE
+│  │  C.resolveAttachment(id)         → Promise<StorageRef> ⊎ E_CORE
+│  │  C.listCapabilities()            → Promise<CapabilityDTO[]> ⊎ E_CORE
+│  │  C.exportSession(session_id)     → Promise<Markdown> ⊎ E_CORE
+│  │
+│  │  Server và CLI CHỈ import Core Public API.
+│  │  Cấm import thẳng STORE / EVENTS / ATTACHMENTS / NOTES.
+│  │
+│  │  IMPORT OWNERSHIP (nội bộ core):
+│  │  ORCH → LLM, TOOLS, EVENTS, STORE, ATTACHMENTS
+│  │  EVENTS → STORE
+│  │  STORE không import module nào trong core.
+│  │
+│  ├─ orchestrator/                            [TURN EXECUTION CONTROL]
+│  │  │
+│  │  │  X = (RUN_TURN, PARALLEL, ABORT, TURN_REGISTRY)
+│  │  │  X : TurnInput × σ → TurnResult × σ' ⊎ E_EXECUTION
+│  │  │  X(n+1) = T(X(n), R(n), K(n))
+│  │  │  R(n) = canonical ModelResponse
+│  │  │  K(n) = canonical ToolResult[]
+│  │  │
+│  │  │  CONTEXT:
+│  │  │  Context = Store.loadContext(session_id)
+│  │  │  Context = Messages + SettingsPublic + AttachmentRefs
+│  │  │
+│  │  │  CONFIGURATION:
+│  │  │  SettingsPrivate = Store.loadSettingsPrivate()
+│  │  │  BackendConfig = LLM.resolveBackend(SettingsPrivate)
+│  │  │  loadSettingsPrivate: hàm nội bộ, CHỈ đường LLM được gọi.
+│  │  │  SettingsPrivate không vào Context, không ra khỏi core.
+│  │  │
+│  │  │  MODEL INVOCATION:
+│  │  │  R(n) = NormalizeDisposition(
+│  │  │      LLM.createMessage(BackendConfig, Messages(n), ToolDefinitions))
+│  │  │
+│  │  │  PERSIST ORDER — MỘT THỨ TỰ DUY NHẤT:
+│  │  │  R(n) không có tool_calls:
+│  │  │    BEGIN: persist R(n) + model.response event → COMMIT → notify
+│  │  │  R(n) có tool_calls:
+│  │  │    BEGIN:
+│  │  │      persist R(n)
+│  │  │      INSERT ToolCallRecord(status=started) cho mọi call
+│  │  │      INSERT tool.started event cho mọi call
+│  │  │    COMMIT → notify
+│  │  │    → Dispatch từng call theo parallel policy
+│  │  │    BEGIN (mỗi call khi xong):
+│  │  │      UPDATE ToolCallRecord(status=completed, result)
+│  │  │      INSERT tool.completed event
+│  │  │    COMMIT → notify
+│  │  │  Không tồn tại commitTransition(R,K).
+│  │  │  Không dispatch trước khi mốc started COMMIT xong.
+│  │  │
+│  │  │  BUDGET:
+│  │  │  withinBudget =
+│  │  │      (iterations < max_iterations)
+│  │  │      AND (tokens < max_tokens)
+│  │  │      AND (cost < max_cost)
+│  │  │  Kiểm tra sau mỗi model response, theo usage đã nhận.
+│  │  │  Đây là post-response limit, không phải hard pre-request cap.
+│  │  │  Budget vượt mà R(n) có tool_calls chưa chạy:
+│  │  │    → KHÔNG dispatch
+│  │  │    → sinh ToolResult(is_error=true, code=BUDGET_EXCEEDED)
+│  │  │      cho TỪNG call chưa chạy
+│  │  │    → persist đủ cặp call/result qua mốc completed
+│  │  │    → turn failed(BUDGET_EXCEEDED)
+│  │  │  Cấm để tool call mồ côi không có ToolResult.
+│  │  │
+│  │  │  TERMINATION:
+│  │  │  final + tool_calls=[]        → completed
+│  │  │  continue + tool_calls=[]     → failed(INVALID_CONTINUE)
+│  │  │  final + tool_calls≠[]        → coi là continue
+│  │  │  budget exhausted             → failed (sau khi bù ToolResult)
+│  │  │  AbortSignal                  → aborted
+│  │  │  execution exception          → failed
+│  │  │
+│  │  │  TURN OWNERSHIP:
+│  │  │  TURN_REGISTRY[turn_id] = AbortController
+│  │  │  active(session_id) ≤ 1
+│  │  │  busy session → reject SESSION_BUSY, không xếp hàng ngầm
+│  │  │  client_request_id trùng → trả TurnHandle của turn đã tạo,
+│  │  │    không tạo turn thứ hai (chống POST retry)
+│  │  │
+│  │  │  STARTUP RECOVERY (chạy 1 lần khi core khởi động):
+│  │  │  turn state ∈ {created, running} mà không có trong
+│  │  │    TURN_REGISTRY → failed(INTERRUPTED_BY_RESTART)
+│  │  │  ToolCallRecord started không completed
+│  │  │    → unknown_after_crash, không tự chạy lại
+│  │  │      thao tác non-idempotent
+│  │  │
+│  │  │  FINAL:
+│  │  │  BEGIN: transitionTurn(terminal) + turn.* event
+│  │  │  COMMIT → notify
+│  │  │
+│  │  ├─ run-turn
+│  │  │  runTurn(I, options) → Promise<TurnHandle> ⊎ E_TURN
+│  │  │  TurnHandle = (turn_id, state, events_ref)
+│  │  │  TurnResult = (turn_id, state, terminal_state,
+│  │  │                response, execution_results, usage, error?)
+│  │  │  state ∈ {created, running, completed, failed, aborted}
+│  │  │  terminal_state = state nếu state ∈ Terminal, ngược lại null
+│  │  │  getTurn khi đang chạy: state=running, terminal_state=null,
+│  │  │    response/execution_results là phần đã persist tới hiện tại
+│  │  │
+│  │  ├─ parallel
+│  │  │  effect(tool) ∈ {read_only, write, exec, shared_state}
+│  │  │  independent(read_only) → parallel
+│  │  │  {write, exec, shared_state} → sequential
+│  │  │  ResultOrder = OriginalToolCallOrder
+│  │  │
+│  │  └─ abort
+│  │     abort(turn_id) → AbortResult ⊎ E_ABORT
+│  │     AbortSignal → RUN_TURN + LLM request + tool handler
+│  │     AbortSignal → shell process tree termination
+│  │       → await exit → collect stdout/stderr còn lại
+│  │     terminal(turn_id) → abort là idempotent no-op
+│  │
+│  ├─ llm/                                      [VENDOR-NEUTRAL ADAPTER]
+│  │  │  SettingsPrivate = (provider, model, apiKey, baseUrl?)
+│  │  │  SettingsPublic  = (provider, model, baseUrl?,
+│  │  │                     hasApiKey, apiKeyLast4)
+│  │  │  BackendConfig = Resolve(SettingsPrivate)
+│  │  │  Adapter = AdapterRegistry[BackendConfig.provider]
+│  │  │  Adapter.encode(CanonicalRequest) → VendorRequest → HTTPS
+│  │  │  VendorResponse → Adapter.decode() → ModelResponse
+│  │  │  VendorStream → Adapter.parseStream() → ModelEvent
+│  │  │  ModelResponse = (text?, tool_calls[], disposition, usage)
+│  │  │  disposition ∈ {final, continue}
+│  │  │  ToolCall = (call_id, name, arguments)
+│  │  │  ToolResult = (call_id, content, is_error, code?)
+│  │  │  usage = (input_tokens, output_tokens, cost)
+│  │  │  ModelEvent ∈ {text_delta, tool_call_delta,
+│  │  │                response_completed, usage_updated}
+│  │  │  SystemContext = ShortPrompt + RelevantCapabilities
+│  │  │  apiKey: chỉ adapter authentication;
+│  │  │    encrypted storage hoặc OS Keychain, cấm plaintext SQLite
+│  │  │    apiKey ∉ SettingsPublic, ModelContext, Events, SSE,
+│  │  │             Logs, Export
+│  │  │  GET settings → SettingsPublic only
+│  │  │  PUT settings → apiKey write-only, không bao giờ trả lại
+│  │  │  VendorProtocol ⊂ llm/
+│  │  │  Orchestrator ∩ VendorSpecificTypes = ∅
+│  │
+│  ├─ tools/
+│  │  │  T = (SHELL, FS, PLAN, NOTES)
+│  │  │  ToolDefinition = (name, description, input_schema, effect)
+│  │  │  Registry[name] = (ToolDefinition, Handler)
+│  │  │  Dispatch(call) = Validate → RegistryLookup → Execute
+│  │  │  Tools KHÔNG gọi Store. Mốc started/completed do
+│  │  │    Orchestrator sở hữu, bao ngoài Dispatch.
+│  │  │  InvalidSchema | UnknownTool | ToolException | Cancelled
+│  │  │    → ToolResult(is_error=true)
+│  │  │  ∀ call_i, ∃! result_i: result_i.call_id = call_i.call_id
+│  │  │
+│  │  ├─ shell/
+│  │  │  ShellRequest = (executable, args, cwd, env, timeout, signal)
+│  │  │  ShellChunk = (channel, data), channel ∈ {stdout, stderr}
+│  │  │  ShellResult = (exit_code, stdout, stderr, duration)
+│  │  │  spawn(request) → AsyncIterable<ShellChunk>
+│  │  │  collect(chunks) → Promise<ShellResult>
+│  │  │  terminateTree(pid, signal) → Promise<ExitResult>
+│  │  ├─ run_powershell / run_cmd / run_bash
+│  │  │  run_*(P) → ShellExecution ⊎ E_SHELL
+│  │  │
+│  │  ├─ fs/
+│  │  │  read(path) → FileContent ⊎ E_FS        [read_only]
+│  │  │  list(path) → FileEntry[] ⊎ E_FS        [read_only]
+│  │  │  write(path, content) → WriteResult ⊎ E_FS  [write]
+│  │  │  edit(path, patch) → EditResult ⊎ E_FS      [write]
+│  │  │
+│  │  ├─ plan.ts
+│  │  │  Plan = (plan_id, turn_id, tasks[], updated_at)
+│  │  │  Task = (id, description, status, result?)
+│  │  │  status ∈ {pending, in_progress, completed, failed}
+│  │  │  update_plan(operation) → Plan' = Apply(Plan, operation)
+│  │  │  Plan không có bảng SQLite riêng.
+│  │  │  plan.updated.payload = FULL Plan snapshot (không chỉ operation)
+│  │  │  PlanState = snapshot của plan.updated mới nhất khi replay
+│  │  │  plan.ts ≠ scheduler, ≠ dependency-graph executor
+│  │  │
+│  │  └─ notes.ts
+│  │     readCapabilities("capabilities/*.md") → Capability[]
+│  │     Capability = (name, description, trigger_terms[],
+│  │                   instructions)
+│  │     Resolve(UserInput, Capability[]) → RelevantCapabilities
+│  │     1. Normalize + tokenize UserInput
+│  │     2. Explicit match: name và trigger_terms
+│  │     3. Score theo term overlap với description/instructions
+│  │     4. Filter dưới relevance threshold (ResolveConfig)
+│  │     5. Sort score giảm dần, tie-break theo name
+│  │     6. Bound số lượng (ResolveConfig.max_capabilities)
+│  │     Deterministic với cùng input + corpus + config.
+│  │
+│  ├─ events/                                   [DURABLE EVENT BUS + ZOD]
+│  │  │  Event = (seq, type, session_id, turn_id, payload)
+│  │  │  EventDraft = Event chưa có seq
+│  │  │
+│  │  │  MỘT CỬA DUY NHẤT cho mọi event durable:
+│  │  │  publish(draft) =
+│  │  │    validate(draft) theo Zod schema của type
+│  │  │    → Store.appendEvent(draft)   [Store cấp seq
+│  │  │        trong transaction, trả Event đã có seq]
+│  │  │    → COMMIT
+│  │  │    → notify(subscribers, event)
+│  │  │  Event ghi kèm transaction khác (tool started/completed,
+│  │  │    plan.updated, turn terminal) cũng đi qua appendEvent
+│  │  │    trong cùng transaction đó, và notify CHỈ sau COMMIT.
+│  │  │  Cấm INSERT event thẳng bỏ qua appendEvent.
+│  │  │  Cấm notify trước COMMIT.
+│  │  │
+│  │  │  subscribe(session_id, from_seq) → AsyncIterable<Event>
+│  │  │  Handoff: RegisterBuffer → Snapshot(W)
+│  │  │    → Replay(from_seq, W] → FlushBuffer(seq > W) → Live
+│  │  │  Replay guarantee: seq > from_seq, tăng dần,
+│  │  │    không gap, không trùng ở điểm handoff.
+│  │  │
+│  │  │  EVENT TYPES (durable, có seq, replay được):
+│  │  │  turn.created, turn.running, turn.completed,
+│  │  │  turn.failed, turn.aborted, model.response,
+│  │  │  tool.started, tool.output, tool.completed,
+│  │  │  plan.updated, attachment.created
+│  │  │
+│  │  │  EPHEMERAL (live-only, không seq, không persist,
+│  │  │             không replay):
+│  │  │  model.delta
+│  │  │  Mất delta khi reconnect là chấp nhận được vì
+│  │  │  model.response durable chứa text đầy đủ.
+│  │  │
+│  │  │  tool.output = (channel, chunk), channel ∈ {stdout, stderr}
+│  │  │  Chunk được gộp (coalesce) tối đa 100ms hoặc 8KB
+│  │  │    trước khi publish, cấm persist từng chunk thô.
+│  │
+│  ├─ store/                                    [SQLITE PERSISTENT STATE]
+│  │  │  σ = (SESSION, MESSAGE, TURN, TOOL, SETTINGS,
+│  │  │       EVENT, ATTACHMENT)
+│  │  │  Session = (session_id, metadata, created_at, updated_at)
+│  │  │  Message = (message_id, session_id, role, content, timestamp)
+│  │  │  Turn = (turn_id, session_id, client_request_id, state,
+│  │  │          usage, timestamps, error)
+│  │  │    UNIQUE(session_id, client_request_id)
+│  │  │  ToolCallRecord = (call_id, turn_id, tool_name, arguments,
+│  │  │    status, started_at, completed_at, result, error)
+│  │  │  ToolStatus ∈ {started, completed, unknown_after_crash}
+│  │  │  EventRecord = (session_id, seq, type, turn_id, payload)
+│  │  │    UNIQUE(session_id, seq)
+│  │  │
+│  │  │  OPERATIONS:
+│  │  │  loadContext(session_id) → Context ⊎ E_DB
+│  │  │  loadSettingsPrivate() → SettingsPrivate ⊎ E_DB [nội bộ]
+│  │  │  loadSettingsPublic() → SettingsPublic ⊎ E_DB
+│  │  │  saveSettings(SettingsWriteDTO) → SettingsPublic ⊎ E_DB
+│  │  │  createTurn(input) → Turn ⊎ E_DB
+│  │  │  claimTurn(session_id, turn_id) → ClaimResult ⊎ E_DB
+│  │  │  transitionTurn(id, state) → Turn ⊎ E_DB
+│  │  │  persistModelResponse(R) → CommitResult ⊎ E_DB
+│  │  │  recordToolsStarted(R, calls[]) → CommitResult ⊎ E_DB
+│  │  │    [một transaction: R + started records + events]
+│  │  │  recordToolCompleted(call, result) → CommitResult ⊎ E_DB
+│  │  │    [một transaction: completed record + event]
+│  │  │  markInterruptedOnStartup() → RecoveryResult ⊎ E_DB
+│  │  │  appendEvent(draft) → Event ⊎ E_DB  [cấp seq tại đây]
+│  │  │  replayEvents(session_id, from_seq) → Event[] ⊎ E_DB
+│  │  │  listSessions / createSession / loadSessionMessages
+│  │  │
+│  │  │  next_seq(session_id) = previous_seq + 1,
+│  │  │    cấp nguyên tử trong transaction appendEvent.
+│  │  │  active_turn_count(session_id) ≤ 1, claim nguyên tử.
+│  │  │  Terminal state bất biến, transition idempotent.
+│  │  │  Mọi ghi nhiều bảng: BEGIN → writes → COMMIT,
+│  │  │    lỗi → ROLLBACK, không nửa cặp call/result.
+│  │
+│  └─ attachments/                              [FILE/IMAGE HANDLING]
+│     │  Attachment = (id, session_id, filename, mime_type,
+│     │                size, storage_ref)
+│     │  receive / validate / store / resolve
+│     │  image → ImageBlock, PDF → DocumentBlock,
+│     │  text → TextBlock, binary khác → ToolReadableFileRef
+│     │  mapToModel(Attachment[]) → CanonicalContentBlock[]
+│     │  mapToTool(Attachment) → ToolReadableFileRef
+│
+├─ apps/server/                                 [FASTIFY HTTP SERVER]
+│  │  SV = Fastify(Routes)
+│  │  IMPORT: SERVER → CORE PUBLIC API (chỉ vậy)
+│  │  BIND: 127.0.0.1 mặc định. Không auth ở baseline này,
+│  │    vì server cầm shell + apiKey nên CẤM bind 0.0.0.0
+│  │    nếu chưa có auth. Muốn expose LAN phải thêm auth trước.
+│  └─ routes:
+│     sessions:    GET/POST → Core.listSessions/createSession
+│     turns:       POST → Core.runTurn → 202 TurnHandle
+│                  body chứa client_request_id (chống retry trùng)
+│                  GET /turns/:id → Core.getTurn
+│                  POST /turns/:id/abort → Core.abortTurn
+│                  busy → 409 SESSION_BUSY, invalid → 400,
+│                  unknown session/turn → 404
+│     stream(SSE): Last-Event-ID → from_seq
+│                  Core.subscribeEvents(session_id, from_seq)
+│                  Event → SSEFrame(id=seq, event=type, data=payload)
+│                  model.delta ephemeral → SSEFrame không id
+│     attachments: POST/GET → Core.uploadAttachment/resolveAttachment
+│     settings:    GET → Core.getSettingsPublic
+│                  PUT → Core.saveSettings (apiKey write-only)
+│     capabilities:GET → Core.listCapabilities
+│     export.md:   GET → Core.exportSession
+│                  apiKey ∉ Export, credential ∉ Export
+│
+├─ apps/web/                                    [REACT + VITE + TAILWIND]
+│  │  UIState(n+1) = Reduce(UIState(n), SSEEvent(n))
+│  │  WEB → SERVER: HTTP; SERVER → WEB: SSE
+│  └─ App: Sidebar | ChatPane + Composer | TerminalPane | PlanPane
+│          + CapabilityPane, SettingsDialog, StopButton, ThemeToggle
+│     Sidebar:        GET sessions, select → replay session events
+│     ChatPane:       Submit(content, attachments, client_request_id)
+│                     → POST turns → TurnHandle
+│                     ChatState = Reduce(model.delta, model.response)
+│     TerminalPane:   Reduce(tool.output)
+│     PlanPane:       Reduce(plan.updated), reload → replay,
+│                     state = snapshot mới nhất
+│     CapabilityPane: GET capabilities
+│     SettingsDialog: apiKey masked write-only, không prefill key cũ,
+│                     hiển thị hasApiKey + apiKeyLast4
+│     StopButton:     click → POST abort
+│     ThemeToggle:    Theme ∈ {light, dark, system}
+│
+└─ apps/cli/                                     [REPL, SAME CORE]
+   │  IMPORT: CLI → CORE PUBLIC API (chỉ vậy)
+   │  Core.runTurn → TurnHandle
+   │  Core.subscribeEvents → model.delta / tool.output /
+   │    plan.updated / turn.* → render streaming
+   │  Ctrl+C → Core.abortTurn(active_turn_id)
+   └─ REPL: while(!exit): I=ReadLine, H=runTurn(Parse(I)),
+            render events tới terminal, R=getTurn(H.turn_id), Render(R)
+
+============================================================
+PHẦN B — CHÚ THÍCH TOÁN HỌC, GIAO THỨC VÀ QUAN HỆ GỌI
+============================================================
+
+1. KÝ HIỆU
+S = hệ thống, C = Core, SV = Server, WEB = Web, CLI = REPL
+σ / σ' = persistent state trước / sau xử lý
+I / O = input / output của một turn
+X_n, R_n, K_n = trạng thái, ModelResponse, ToolResult[] tại vòng n
+f : X → Y ⊎ E_f ; Promise<T> ; AsyncIterable<T>
+⊕ nối có thứ tự, → phụ thuộc/ánh xạ, ⇢ gọi runtime,
+⇒ transport protocol, ⊎ hợp loại trừ, ∅ rỗng
+
+2. CANONICAL CONTRACT VÀ VENDOR ADAPTER
+SettingsPrivate = (provider, model, apiKey, baseUrl?)
+SettingsPublic  = (provider, model, baseUrl?, hasApiKey, apiKeyLast4)
+BackendConfig = Resolve(SettingsPrivate)
+Adapter = AdapterRegistry[BackendConfig.provider]
+CanonicalRequest = (system, messages, tools, config)
+ModelResponse = (text?, tool_calls, disposition, usage)
+disposition ∈ {final, continue}
+ToolCall = (call_id, name, arguments)
+ToolResult = (call_id, content, is_error, code?)
+usage = (input_tokens, output_tokens, cost)
+VendorRequest = Adapter.encode(CanonicalRequest)
+ModelResponse = Adapter.decode(HTTPS(VendorRequest))
+ModelEvent = Adapter.parseStream(VendorStream)
+Orchestrator ∩ VendorSpecificTypes = ∅
+stop_reason / tool_use / function_call / functionCall ⊂ llm/ only.
+Đổi provider = đổi Adapter + Settings, không sửa module khác.
+Claude chỉ là một case vendor API; LLM là bất kỳ provider nào
+người dùng nhập apiKey vào Settings.
+apiKey ∈ SettingsPrivate; apiKey ∉ SettingsPublic, ModelContext,
+Events, SSE, Logs, Export. Không plaintext trong SQLite.
+loadSettingsPrivate là đường đọc duy nhất, chỉ LLM path gọi.
+
+NormalizeDisposition(R):
+  continue + tool_calls=[]  → failed(INVALID_CONTINUE)
+  final    + tool_calls≠[]  → disposition := continue
+  continue + tool_calls≠[]  → continue
+  final    + tool_calls=[]  → completed
+
+3. VÒNG LẶP, BUDGET, PARALLEL
+X_(n+1) = T(X_n, R_n, K_n)
+Messages_(n+1) = Messages_n ⊕ R_n ⊕ K_n
+withinBudget(n) = (iterations_n < max_iterations)
+              AND (tokens_n < max_tokens)
+              AND (cost_n < max_cost)
+Budget kiểm tra sau response theo usage; vượt giới hạn thì
+không gọi model tiếp, không dispatch tool mới, nhưng BẮT BUỘC
+sinh ToolResult(is_error=true, code=BUDGET_EXCEEDED) cho mọi
+call chưa chạy và persist đủ cặp trước khi turn failed.
+effect(t) ∈ {read_only, write, exec, shared_state}
+read_only độc lập → Parallel; còn lại → Sequential.
+Kết quả trả theo thứ tự tool call gốc. Không DAG scheduler.
+plan.ts không sở hữu lịch thực thi.
+
+4. TURN, ABORT, RECOVERY
+TurnState = {created, running, completed, failed, aborted}
+created → running → {completed, failed, aborted}
+Terminal bất biến; transition vào terminal idempotent.
+active_turn_count(session_id) ≤ 1; claim nguyên tử;
+busy → 409 SESSION_BUSY; không queue ngầm.
+UNIQUE(session_id, client_request_id): POST retry trả lại
+TurnHandle cũ, không tạo turn mới.
+TurnHandle = (turn_id, state, events_ref), HTTP 202.
+TurnResult = (turn_id, state, terminal_state, response,
+              execution_results, usage, error?)
+terminal_state = state nếu terminal, ngược lại null.
+AbortSignal → RUN_TURN, LLM request, tool handler,
+shell process tree → await exit → collect output → aborted.
+Abort trên terminal = no-op.
+
+Persist order duy nhất:
+  R không tool_calls:
+    BEGIN persist R + model.response event COMMIT → notify
+  R có tool_calls:
+    BEGIN persist R + ToolCallRecord(started)×k
+          + tool.started event×k COMMIT → notify
+    → Dispatch
+    mỗi call xong: BEGIN UPDATE completed + ToolResult
+          + tool.completed event COMMIT → notify
+Không có commitTransition. Không dispatch trước COMMIT started.
+Crash sau side effect, trước mốc completed:
+  started without completed → unknown_after_crash.
+  Không kết luận tool chưa chạy; không tự chạy lại
+  non-idempotent; retry dùng call_id làm idempotency key
+  nếu tool hỗ trợ, còn lại reconcile / chính sách retry rõ ràng.
+  Exactly-once không đảm bảo được chỉ bằng DB transaction.
+Startup recovery: turn created/running không có trong
+TURN_REGISTRY → failed(INTERRUPTED_BY_RESTART);
+tool started dở → unknown_after_crash.
+
+5. EVENT, REPLAY, SSE
+Event = (seq, type, session_id, turn_id, payload)
+seq tăng đơn điệu theo session, Store cấp trong transaction
+appendEvent; publish nhận EventDraft chưa seq.
+Mọi event durable qua một cửa appendEvent, kể cả event ghi
+kèm transaction khác; notify chỉ sau COMMIT.
+subscribe: RegisterBuffer → Snapshot(W) → Replay(from_seq, W]
+→ FlushBuffer(seq > W) → Live. Không gap, không trùng.
+SSEFrame = (id=seq, event=type, data=payload);
+Last-Event-ID = from_seq khi reconnect.
+model.delta: ephemeral, live-only, không seq, không persist,
+SSEFrame không id; model.response durable là bản đầy đủ.
+tool.output: durable nhưng coalesce 100ms / 8KB trước publish.
+EventBus ≠ SSE.
+
+6. ATTACHMENT
+image → ImageBlock; PDF → DocumentBlock; text → TextBlock;
+binary khác → ToolReadableFileRef.
+Adapter chuyển CanonicalContentBlock sang payload vendor.
+Không đưa binary tùy ý vào system prompt.
+
+7. PLAN
+Plan = (plan_id, turn_id, tasks[], updated_at)
+Không bảng riêng; plan.updated.payload = full Plan snapshot.
+PlanState(session) = payload của plan.updated mới nhất.
+Model xin cập nhật, plan.ts validate + Apply,
+events persist, PlanPane render, Orchestrator điều khiển thực thi.
+Plan ≠ Scheduler.
+
+8. NOTES / CAPABILITY
+Capability = (name, description, trigger_terms[], instructions)
+Resolve: normalize/tokenize → explicit match name+trigger_terms
+→ score term overlap → filter threshold → sort score desc,
+tie-break name → bound max_capabilities.
+Deterministic với cùng input, corpus, ResolveConfig.
+
+9. QUAN HỆ MODULE VÀ GIAO THỨC
+Server → CorePublicAPI   : TS import + function invocation
+CLI → CorePublicAPI      : TS import + function invocation
+Web → Server             : HTTP JSON DTO
+Server → Web             : HTTP SSE
+Orchestrator → LLM       : internal call, canonical types
+LLM → Vendor API         : HTTPS
+Orchestrator → Tools     : internal call, ToolCall/ToolResult
+Tools/shell → OS         : Child Process API
+Tools/fs → OS            : Filesystem API
+Orchestrator → Store     : internal call, DTO
+Store → SQLite           : SQL + transaction
+Orchestrator → Events    : publish(EventDraft)
+Events → Store           : appendEvent / replayEvents
+Events → Server SSE      : in-process pub/sub
+Orchestrator → Attachments / Notes / plan.ts : internal call
+Server bind 127.0.0.1, không auth ở baseline;
+cấm bind 0.0.0.0 khi chưa có auth.
+
+Import graph:
+  Server → CorePublicAPI; CLI → CorePublicAPI
+  Orchestrator → LLM, Tools, Events, Store, Attachments
+  Events → Store; Tools → Shell, FS, plan.ts, notes.ts
+  LLM không phụ thuộc Orchestrator.
+  Store không phụ thuộc module core nào, không gọi ngược Events.
+  Tools không gọi Store; Orchestrator sở hữu mốc persist.
+
+Runtime call graph:
+  Web → HTTP → Server → Core.runTurn → Orchestrator
+  CLI → Core.runTurn → Orchestrator
+  Orchestrator → Store.loadContext / loadSettingsPrivate
+    → Attachments.resolve → Notes.Resolve
+    → LLM.resolveBackend → LLM.createMessage
+    → Store.recordToolsStarted → Tools.Dispatch
+    → Store.recordToolCompleted → Events.publish/notify
+  Server SSE / CLI → Core.subscribeEvents → Events.subscribe
+
+10. BẤT BIẾN KIẾN TRÚC
+Core ⟂ UI
+Web ∩ DirectToolExecution = ∅
+CLI ∩ DuplicateCore = ∅
+Orchestrator ∩ VendorSpecificTypes = ∅
+Server ∩ CoreInternals = ∅; CLI ∩ CoreInternals = ∅
+Plan ≠ Scheduler; EventBus ≠ SSE
+ModelInference ≠ ToolExecution
+TerminalTurn ⇒ Immutable
+ToolCall ⇒ ExactlyOne(ToolResult), kể cả khi budget vượt
+Session ⇒ AtMostOne(RunningTurn)
+(session_id, client_request_id) ⇒ AtMostOne(Turn)
+GET settings ⇒ SettingsPublic; apiKey ∉ mọi output
+Dispatch(call) ⇒ DurableStartedRecord đã COMMIT
+KnownCompletion(call) ⇒ DurableCompletedRecord
+StartedWithoutCompleted ⇒ UnknownOutcome
+UnknownOutcome ∧ NonIdempotent ⇒ NoBlindAutomaticRetry
+Mọi event durable ⇒ qua appendEvent, notify sau COMMIT
+plan.updated.payload = FullPlanSnapshot
+model.delta ⇒ Ephemeral, không persist
+CLI Ctrl+C ⇒ abortTurn; ShellAbort ⇒ TerminateProcessTree
+Budget = iterations AND tokens AND cost
+ServerBind = 127.0.0.1 khi chưa có auth
+
+11. RANH GIỚI TRÁCH NHIỆM
+LLM: canonical ↔ vendor protocol.
+Orchestrator: vòng đời turn, inference loop, dispatch,
+  budget, cancellation, mốc persist started/completed.
+Tools: handler thực thi cụ thể, không gọi Store.
+Events: validate, cấp đường ghi duy nhất qua Store,
+  notify sau commit, subscribe/replay.
+Store: persistent state, transaction, seq, turn claim,
+  tool records, settings, event records.
+Attachments: vòng đời file và mapping.
+Server: HTTP/SSE/DTO boundary, chỉ qua Core Public API.
+Web: hiển thị, gửi input, nhận event.
+CLI: REPL, streaming, Ctrl+C → abort.
+Core là runtime dùng chung duy nhất; không bản sao engine.
+
+KẾT THÚC SPECIFICATION
+
+======================================================================================
+
+VỚI MỌI NHIỆM VỤ ĐẦU VÀO CỦA CREATOR HOẶC NGƯỜI DÙNG KHÁC NẾU CÓ HỆ THỐNG VỀ CƠ BẢN SẼ PHÂN LOẠI VÀ XỬ LÝ CHUNG THEO MÔ TẢ SAU
+SAU ĐÂY LÀ MÔ TẢ HỆ THỐNG CHAT CLI KHI Ở VAI TRÒ MỘT HỆ THỐNG NGHIỆP VỤ AGENT CODING NHẬN NHIỆM VỤ IMPLEMENT HỆ THỐNG SPECIFICATION ĐƯỢC TỰ CHỌN VÀ 
+SETUP CÁC THÔNG TIN CỦA TOÀN BỘ HỆ THỐNG TỪ AUTH, SECRET, NGÔN NGỮ LẬP TRÌNH VÀ CÁCH XÂY DỰNG HỆ THỐNG. MIỄN SAO ĐÚNG VỚI KIẾN TRÚC VÀ CHỨC NẰNG TRONG THIẾT KẾ TRONG ĐẶC TẢ LÀ ĐƯỢC VÀ TUÂN THỦ CÁC RULE CHUNG HƯỚNG DẪN CUỐI TRIỂN KHAI. 
+
+TASK.md
+
+PROJECT: CHAT-CLI
+BASELINE: CONSOLIDATED / IMPLEMENTATION BASELINE (FIXED)
+REFERENCE: CHAT-CLI — ARCHITECTURE SPECIFICATION
+
+SCOPE: COMPLETE SYSTEM IMPLEMENTATION
+STATUS: NOT STARTED
+
+00. SYSTEM CONTRACT
+S = (C, SV, WEB, CLI)
+
+C = (ORCH, LLM, TOOLS, EVENTS, STORE, ATTACHMENTS)
+
+I = (session_id, client_request_id, content, attachments, metadata)
+
+O = (turn_id, response, execution_results, terminal_state)
+
+F_CHATCLI : I × σ → O × σ' ⊎ E_SYSTEM
+
+Architecture constraints
+Core độc lập với UI.
+Server chỉ import Core Public API.
+CLI chỉ import Core Public API.
+Web không trực tiếp thực thi tools.
+CLI và Web dùng chung Core Runtime.
+LLM không sở hữu quá trình thực thi tool.
+Orchestrator không phụ thuộc vendor-specific types.
+Store không phụ thuộc ngược các module Core.
+Events sử dụng Store để persist.
+Tools không trực tiếp gọi Store.
+Plan không phải Scheduler.
+EventBus không phải SSE.
+PHASE 01. REPOSITORY & CONTRACTS
+01.1 Repository structure
+
+Scope: chat-cli/
+
+Tasks
+Kiểm tra cấu trúc repository hiện tại.
+Xác định các file và thư mục đã tồn tại.
+Đối chiếu với Architecture Specification.
+Xác định các file chức năng còn thiếu.
+Xác định dependencies giữa packages và apps.
+Xác định TypeScript contracts dùng chung.
+Xác định package exports.
+Kiểm tra import boundaries.
+Required structure
+chat-cli/
+├── packages/
+│   └── core/
+│       ├── orchestrator/
+│       ├── llm/
+│       ├── tools/
+│       │   ├── shell/
+│       │   ├── fs/
+│       │   ├── plan.ts
+│       │   └── notes.ts
+│       ├── events/
+│       ├── store/
+│       └── attachments/
+├── apps/
+│   ├── server/
+│   ├── web/
+│   └── cli/
+└── TASK.md
+
+
+Lưu ý: Đây là cây thành phần được specification xác định, không phải danh sách đầy đủ tên file nguồn.
+
+01.2 Canonical contracts
+
+Owner: packages/core/
+
+Contracts
+TurnInput
+TurnHandle
+TurnResult
+ModelResponse
+ModelEvent
+ToolCall
+ToolResult
+ToolDefinition
+Event
+EventDraft
+SessionDTO
+AttachmentDTO
+SettingsPublic
+SettingsPrivate
+CapabilityDTO
+Plan
+Task
+Verification
+Các module dùng chung canonical types.
+Vendor-specific types chỉ tồn tại trong llm/.
+Server và CLI không truy cập internal types trái hợp đồng.
+API key không xuất hiện trong public DTO.
+PHASE 02. CORE RUNTIME
+02.1 Core Public API
+
+Owner: packages/core/
+
+Functions
+runTurn
+getTurn
+abortTurn
+subscribeEvents
+listSessions
+createSession
+getSettingsPublic
+saveSettings
+uploadAttachment
+resolveAttachment
+listCapabilities
+exportSession
+Verification
+Public API được export đúng.
+Internal implementation không bị export ngoài hợp đồng.
+Server sử dụng duy nhất Public API.
+CLI sử dụng duy nhất Public API.
+PHASE 03. STORE
+
+Owner: packages/core/store/
+
+03.1 Persistent state
+Entities
+Session
+Message
+Turn
+ToolCallRecord
+Settings
+EventRecord
+Attachment
+03.2 Database operations
+loadContext
+loadSettingsPrivate
+loadSettingsPublic
+saveSettings
+createTurn
+claimTurn
+transitionTurn
+persistModelResponse
+recordToolsStarted
+recordToolCompleted
+markInterruptedOnStartup
+appendEvent
+replayEvents
+listSessions
+createSession
+loadSessionMessages
+03.3 Persistence invariants
+SQLite transaction atomicity.
+Rollback khi transaction thất bại.
+Unique (session_id, client_request_id).
+Unique (session_id, seq).
+Atomic turn claim.
+Terminal state immutable.
+Started/completed persistence.
+Crash recovery records.
+Secret storage không dùng plaintext SQLite.
+03.4 Verification
+Transaction tests.
+Concurrent claim tests.
+Duplicate request tests.
+Terminal transition tests.
+Recovery tests.
+PHASE 04. EVENTS
+
+Owner: packages/core/events/
+
+04.1 Event contracts
+Event schema.
+EventDraft schema.
+Zod validation.
+Durable event classification.
+Ephemeral event classification.
+04.2 Durable events
+turn.created
+turn.running
+turn.completed
+turn.failed
+turn.aborted
+model.response
+tool.started
+tool.output
+tool.completed
+plan.updated
+attachment.created
+04.3 Ephemeral events
+model.delta
+04.4 Operations
+publish
+subscribe
+replay
+notify
+04.5 Event guarantees
+Append through Store.
+Atomic sequence allocation.
+Notify after COMMIT.
+Replay ordering.
+RegisterBuffer.
+Snapshot watermark.
+Replay-to-live handoff.
+Duplicate prevention.
+Tool output coalescing.
+04.6 Verification
+Event validation tests.
+Replay tests.
+Reconnection tests.
+Transaction rollback tests.
+Concurrent event tests.
+PHASE 05. LLM
+
+Owner: packages/core/llm/
+
+05.1 Backend configuration
+SettingsPrivate.
+SettingsPublic.
+BackendConfig.
+Backend resolution.
+Adapter registry.
+05.2 Canonical adapter
+Adapter.encode
+Adapter.decode
+Adapter.parseStream
+LLM.createMessage
+ModelResponse normalization.
+ModelEvent normalization.
+ToolCall normalization.
+Usage normalization.
+05.3 Vendor independence
+Provider selection.
+Model selection.
+API authentication.
+Base URL handling.
+Vendor protocol isolation.
+Canonical tool definitions.
+05.4 Security
+API key write-only.
+API key encryption hoặc OS Keychain.
+Secret không vào model context.
+Secret không vào events.
+Secret không vào logs.
+Secret không vào exports.
+05.5 Verification
+Adapter contract tests.
+Provider switching tests.
+Streaming normalization tests.
+ToolCall normalization tests.
+Secret exposure tests.
+PHASE 06. TOOLS
+
+Owner: packages/core/tools/
+
+06.1 Tool Registry
+ToolDefinition.
+Tool handler registration.
+Schema validation.
+Tool lookup.
+Tool dispatch.
+Error normalization.
+06.2 Shell
+
+Owner: packages/core/tools/shell/
+
+Functions
+spawn
+collect
+terminateTree
+run_powershell
+run_cmd
+run_bash
+Contracts
+ShellRequest
+ShellChunk
+ShellResult
+ShellExecution
+Verification
+stdout/stderr capture.
+Exit code handling.
+Timeout handling.
+AbortSignal propagation.
+Process tree termination.
+Resource cleanup.
+06.3 Filesystem
+
+Owner: packages/core/tools/fs/
+
+Functions
+read
+list
+write
+edit
+Verification
+Input schema validation.
+Read-only classification.
+Write classification.
+Error normalization.
+File operation tests.
+06.4 Plan
+
+File: packages/core/tools/plan.ts
+
+Contracts
+Plan.
+Task.
+Task status.
+Plan operation.
+Apply operation.
+Functions
+update_plan
+Invariants
+Full Plan snapshot.
+plan.updated event.
+Replay reconstruction.
+No separate Plan SQLite table.
+No scheduler responsibility.
+Verification
+Plan validation tests.
+Update operation tests.
+Plan replay tests.
+06.5 Notes & Capabilities
+
+File: packages/core/tools/notes.ts
+
+Functions
+readCapabilities
+Resolve
+Resolution pipeline
+Normalize.
+Tokenize.
+Explicit match.
+Relevance scoring.
+Threshold filtering.
+Deterministic sorting.
+Max capabilities limit.
+Verification
+Capability loading tests.
+Trigger matching tests.
+Deterministic resolution tests.
+PHASE 07. ATTACHMENTS
+
+Owner: packages/core/attachments/
+
+07.1 Attachment lifecycle
+Receive.
+Validate.
+Store.
+Resolve.
+07.2 Content mapping
+ImageBlock.
+DocumentBlock.
+TextBlock.
+ToolReadableFileRef.
+07.3 Functions
+mapToModel
+mapToTool
+07.4 Verification
+MIME validation.
+File size validation.
+Storage reference tests.
+Content mapping tests.
+PHASE 08. ORCHESTRATOR
+
+Owner: packages/core/orchestrator/
+
+08.1 Run Turn
+
+Component: run-turn
+
+Turn creation.
+Atomic claim.
+Context loading.
+Attachment resolution.
+Capability resolution.
+Backend invocation.
+ModelResponse normalization.
+ToolCall processing.
+ToolResult processing.
+Turn termination.
+08.2 Execution loop
+X(n+1) = T(X(n), R(n), K(n))
+
+Model invocation.
+Response handling.
+Tool dispatch.
+Result collection.
+Context continuation.
+Termination evaluation.
+08.3 Persistence order
+ModelResponse persistence.
+Tool started persistence.
+COMMIT before dispatch.
+Tool completed persistence.
+Notify after COMMIT.
+Terminal transition persistence.
+08.4 Parallel policy
+
+Component: parallel
+
+Read-only independence evaluation.
+Parallel read-only execution.
+Sequential write execution.
+Sequential exec execution.
+Sequential shared-state execution.
+Original result ordering.
+08.5 Budget
+max_iterations
+max_tokens
+max_cost
+Post-response budget validation.
+Budget exceeded handling.
+Missing ToolResult compensation.
+08.6 Abort
+
+Component: abort
+
+AbortController registry.
+LLM cancellation.
+Tool cancellation.
+Shell cancellation.
+Process exit collection.
+Terminal abort no-op.
+08.7 Recovery
+Startup recovery.
+Interrupted turn detection.
+Unknown tool outcome detection.
+Non-idempotent retry prevention.
+08.8 Verification
+Turn lifecycle tests.
+Parallel policy tests.
+Budget exhaustion tests.
+Abort tests.
+Crash recovery tests.
+ToolCall/ToolResult consistency tests.
+PHASE 09. SERVER
+
+Owner: apps/server/
+
+09.1 Fastify
+Server initialization.
+Route registration.
+Request validation.
+Error mapping.
+Core Public API integration.
+09.2 Routes
+Sessions
+GET sessions.
+POST sessions.
+Turns
+POST turns.
+GET turn.
+POST abort.
+Streaming
+SSE endpoint.
+Last-Event-ID support.
+Durable event replay.
+Ephemeral event streaming.
+Attachments
+POST attachment.
+GET attachment.
+Settings
+GET public settings.
+PUT settings.
+Capabilities
+GET capabilities.
+Export
+GET Markdown export.
+09.3 Server boundaries
+Default bind 127.0.0.1.
+Reject unauthorized LAN exposure.
+Server không import Core internals.
+API key không có trong responses.
+09.4 Verification
+HTTP contract tests.
+SSE tests.
+Error mapping tests.
+Core integration tests.
+PHASE 10. WEB
+
+Owner: apps/web/
+
+10.1 Application
+React initialization.
+Vite configuration.
+Tailwind configuration.
+HTTP client.
+SSE client.
+UI state reducer.
+10.2 UI components
+Sidebar
+Session listing.
+Session selection.
+Session replay.
+ChatPane
+Message display.
+Model streaming.
+Durable response reconciliation.
+Composer
+Input.
+Attachment selection.
+Client request ID.
+Turn submission.
+TerminalPane
+Tool output rendering.
+stdout/stderr display.
+PlanPane
+Plan snapshot rendering.
+Plan replay reconstruction.
+CapabilityPane
+Capability listing.
+SettingsDialog
+Public settings.
+API key write-only.
+API key masked state.
+StopButton
+Abort request.
+ThemeToggle
+Light.
+Dark.
+System.
+10.3 Verification
+Rendering tests.
+HTTP integration tests.
+SSE reducer tests.
+Reconnection tests.
+Session replay tests.
+PHASE 11. CLI
+
+Owner: apps/cli/
+
+11.1 REPL
+Input reading.
+Input parsing.
+Core.runTurn invocation.
+TurnHandle processing.
+Event subscription.
+Streaming rendering.
+TurnResult retrieval.
+Final response rendering.
+11.2 Terminal events
+model.delta
+model.response
+tool.output
+plan.updated
+turn.*
+11.3 Cancellation
+Ctrl+C handling.
+Core.abortTurn invocation.
+Terminal state handling.
+11.4 Verification
+REPL tests.
+Streaming tests.
+Abort tests.
+Core integration tests.
+PHASE 12. SYSTEM INTEGRATION
+12.1 Import graph
+Server → Core Public API.
+CLI → Core Public API.
+Orchestrator → LLM.
+Orchestrator → Tools.
+Orchestrator → Events.
+Orchestrator → Store.
+Orchestrator → Attachments.
+Events → Store.
+Tools → Shell / FS / Plan / Notes.
+12.2 Runtime flow
+Web → HTTP → Server → Core.
+CLI → Core.
+Core → Orchestrator.
+Orchestrator → LLM.
+LLM → Adapter.
+Adapter → Provider.
+Orchestrator → Tools.
+Tools → OS.
+Orchestrator → Store.
+Events → Store.
+Events → Server SSE.
+SSE → Web.
+Core events → CLI.
+12.3 End-to-end scenarios
+User input → ModelResponse.
+User input → ToolCall → ToolResult → ModelResponse.
+Multiple tool calls.
+Parallel read-only calls.
+Sequential execution.
+Tool failure.
+Budget exhaustion.
+Abort.
+Crash recovery.
+Session replay.
+Duplicate request.
+Attachment processing.
+Plan updates.
+Provider switching.
+PHASE 13. ARCHITECTURE VERIFICATION
+13.1 Invariant verification
+Core ⟂ UI.
+Orchestrator ∩ VendorSpecificTypes = ∅.
+Web ∩ DirectToolExecution = ∅.
+CLI ∩ DuplicateCore = ∅.
+TerminalTurn ⇒ Immutable.
+Session ⇒ AtMostOne(RunningTurn).
+RequestId ⇒ AtMostOne(Turn).
+Dispatch ⇒ DurableStartedRecord committed.
+KnownCompletion ⇒ DurableCompletedRecord.
+StartedWithoutCompleted ⇒ UnknownOutcome.
+NonIdempotent unknown outcome ⇒ No blind retry.
+Durable Event ⇒ AppendEvent.
+Notify ⇒ After COMMIT.
+PlanEvent ⇒ FullPlanSnapshot.
+ModelDelta ⇒ Ephemeral.
+Budget ⇒ Iterations AND Tokens AND Cost.
+ShellAbort ⇒ TerminateProcessTree.
+13.2 Cross-file consistency
+Public API signatures match implementations.
+Canonical DTO contracts match producers and consumers.
+Types không bị định nghĩa trùng và lệch nhau.
+ToolDefinition khớp ToolHandler.
+Event payload khớp Event schema.
+Store operations khớp Orchestrator calls.
+Server routes khớp Core API.
+Web reducers khớp Event contracts.
+CLI event rendering khớp Event contracts.
+Không có dependency cycle trái specification.
+13.3 Specification consistency
+Xác minh đường truy cập loadSettingsPrivate giữa Orchestrator, LLM và Store.
+Xác minh model.response durable trong cả hai nhánh có và không có tool calls.
+Xác minh quan hệ giữa ToolResult và trạng thái unknown_after_crash.
+Xác minh event append trong cùng database transaction.
+Ghi nhận điểm chưa thống nhất, không tự ý thay đổi fixed baseline.
+PHASE 14. IMPLEMENTATION TRACKING
+14.1 File-level work record
+
+Áp dụng cho từng file nguồn thực tế được phát hiện hoặc tạo ra trong repository.
+
+file: null
+owner: null
+responsibility: null
+
+contracts:
+  exports: []
+  imports: []
+  input: []
+  output: []
+  errors: []
+
+dependencies:
+  required_files: []
+  consumers: []
+
+implementation:
+  status: pending
+  completed_functions: []
+  remaining_functions: []
+
+verification:
+  test_files: []
+  assertions: []
+  results: []
+
+issues: []
+
+14.2 Work status
+pending
+in_progress
+completed
+failed
+
+
+Đây là trạng thái theo dõi triển khai TASK.md; không thay thế TurnState hoặc ToolStatus của Core Runtime.
+
+14.3 File completion conditions
+
+Một file chỉ được đánh dấu hoàn thành khi:
+
+Chức năng đã triển khai.
+Contracts tương thích.
+Import boundaries hợp lệ.
+Tests tương ứng thành công.
+Không vi phạm bất biến kiến trúc.
+Các file phụ thuộc đã được kiểm tra tích hợp.
+PHASE 15. FINAL ACCEPTANCE
+System completeness
+Core Public API hoàn chỉnh.
+Orchestrator hoàn chỉnh.
+LLM adapters hoàn chỉnh theo phạm vi triển khai.
+Tools hoàn chỉnh.
+Events hoàn chỉnh.
+Store hoàn chỉnh.
+Attachments hoàn chỉnh.
+Server hoàn chỉnh.
+Web hoàn chỉnh.
+CLI hoàn chỉnh.
+Integration
+Toàn bộ import graph hợp lệ.
+Toàn bộ runtime call graph được kiểm thử.
+Canonical contracts nhất quán.
+Persistent state nhất quán.
+Event replay hoạt động.
+Cancellation hoạt động.
+Crash recovery hoạt động.
+Security boundaries được kiểm tra.
+Final outputs
+Danh sách file đã triển khai.
+Danh sách chức năng đã hoàn thành.
+Danh sách test và kết quả.
+Những giới hạn còn tồn tại.
+Những sai khác so với specification.
+Tổng kết trạng thái hệ thống.
+
+END TASK.md
+DISTRIBUTED EXECUTION PLATFORM
+NỀN TẢNG THỰC THI PHÂN TÁN
+Technical Architecture, Implementation & Deployment Specification
+Đặc tả Kiến trúc Kỹ thuật, Triển khai & Vận hành
+
+Version / Phiên bản: 1.0
+Rule / Quy ước: 11 logical components are preserved. No additional layer.
+Giữ nguyên 11 thành phần logic. Không thêm tầng kiến trúc.
+Terminology: Protocol != Specification != Interface != Schema != Runtime
+!= Implementation != Deployment != Data
+
+================================================================
+0. DEPLOYMENT SIMPLIFICATION / ĐƠN GIẢN HÓA TRIỂN KHAI
+Logical Architecture != Deployment Topology
+Kiến trúc Logic != Cấu trúc Triển khai
+
+11 logical components / 11 thành phần logic
+-> 4 deployment units / 4 đơn vị triển khai
+
+[1] client : ClientUI (static web / mobile / desktop)
+[2] server : Gateway + ControlPlane + Orchestrator
++ ModelGateway + ToolRegistry + PolicyEngine
+(1 process, module nội bộ, interface rõ ràng)
+[3] worker : WorkerRuntime + CapabilityServer
+(1 process; tách container riêng khi cần cách ly)
+[4] postgres : StateStore (PostgreSQL)
+[ext] IdentityProvider: OIDC provider ngoài (không tự viết)
+[ext] Model Provider : API ngoài hoặc local inference server
+
+Nguyên tắc: tách process chỉ khi có nhu cầu đo được
+(cách ly bảo mật, scale độc lập, giới hạn tài nguyên).
+Không tách microservice theo số module logic.
+
+================================================================
+
+CLIENT SIDE / PHÍA CLIENT
+================================================================
+ClientUI
+|
++-- Input / Nhập dữ liệu
+| +-- Text Input
+| +-- Voice Input -> Speech-to-Text -> Text (trước khi gửi command)
+| +-- Structured Input / Form -> JSON object theo schema của form
+| +-- File Attachment -> upload riêng, command chỉ chứa artifactRef
+| (không nhúng file lớn vào JSON command)
+|
++-- Rendering / Hiển thị
+| +-- Text / Markdown (sanitize HTML, không render raw HTML từ model)
+| +-- JSON (structured output theo outputSchema)
+| +-- Streaming Output (ghép delta theo event sequence)
+| +-- Approval Prompt {approvalId, toolName, argsPreview, riskLevel}
+| +-- Artifact Rendering {artifactId, mimeType, downloadUrl có hạn}
+| +-- Error Rendering {errorCode, message} (không hiển thị stack trace)
+|
++-- Event Subscription / Đăng ký sự kiện
+| +-- Mặc định: SSE (server -> client, 1 chiều)
+| | GET /v1/sessions/{sessionId}/events
+| | Header: Authorization, Last-Event-ID: <cursor>
+| (chỉ thực hiện được bằng Fetch + ReadableStream, xem Mục 10.1)
+| | Event format:
+| | id: <sequence>
+| | event: <eventType>
+| | data: <JSON 1 dòng>
+| | Heartbeat: comment ": ping" mỗi 15-30s (chống proxy timeout)
+| | Reconnect: client tự reconnect + gửi Last-Event-ID (Mục 10.1)
+| +-- Chỉ dùng WebSocket khi cần client -> server liên tục
+| | (voice streaming, điều khiển thời gian thực)
+| +-- Polling dự phòng: GET .../events?after=<cursor>&limit=100
+|
++-- Cursor Management / Quản lý cursor
+| +-- sessionId, lastCursor, pendingCommandId: lưu local storage
+| +-- Chỉ tăng lastCursor sau khi event đã render/lưu thành công
+| +-- Event trùng sequence: bỏ qua (dedupe phía client)
+| +-- Resume: gửi lastCursor, server trả suffix, không bỏ event
+|
++-- Command Interface / Giao diện lệnh
+| +-- POST /v1/sessions/{sessionId}/commands
+| +-- Header: Authorization: Bearer <access_token>
+| | Idempotency-Key: <commandId>
+| | Content-Type: application/json
+| +-- Body:
+| | {
+| | "commandId": "UUIDv7",
+| | "sessionId": "UUID",
+| | "type": "user_input | approval_decision | cancel",
+| | "input": { "text": "...", "artifactRefs": [] },
+| | "lastCursor": 123
+| | }
+| +-- Response 202 Accepted {commandId, status:"accepted"}
+| 202 = đã tiếp nhận, KHÔNG phải đã hoàn thành
+| Kết quả nhận qua SSE event theo cursor
+|
++-- Client Protocol
++-- HTTPS / TLS 1.2+ (mặc định TLS 1.3 khi hỗ trợ)
++-- REST / JSON cho command; SSE cho event
++-- OAuth 2.0 Authorization Code + PKCE (S256) cho user login
++-- Access token ngắn hạn; refresh token rotation
++-- Không lưu client secret trong client công khai
+================================================================
+2. SERVER SIDE / PHÍA SERVER
+SERVER (deployment unit [2], 1 process)
+|
++-- Gateway
+| +-- HTTP Server: HTTP/1.1 + HTTP/2, TLS termination tại reverse proxy
+| +-- Routes tối thiểu:
+| | POST /v1/sessions
+| | POST /v1/sessions/{id}/commands
+| | GET /v1/sessions/{id}/events (SSE)
+| | GET /v1/tools (danh sách hiển thị)
+| | GET /healthz (liveness) GET /readyz (readiness: DB ok)
+| +-- Authentication Middleware
+| | +-- JWT: verify signature qua JWKS (cache, refetch khi kid lạ)
+| | +-- Kiểm tra: iss, aud, exp, nbf, alg trong allowlist
+| | +-- JWT là định dạng token, không thay OAuth 2.0 / OIDC
+| +-- Rate Limiter: token bucket theo user + IP
+| | Response 429 + Retry-After
+| +-- Request Limits: body size, timeout, max concurrent SSE/user
+| +-- CORS allowlist; Security headers
+| +-- Context Propagation nội bộ:
+| {identity, sessionId, commandId, traceparent}
+| traceparent theo W3C Trace Context
+|
++-- ControlPlane
+| +-- Identity: userId, orgId, roles, scopes (từ token claims)
+| +-- Authorization Policy: RBAC mặc định; ABAC chỉ khi cần điều kiện
+| +-- Registry Management: đăng ký/phiên bản tool (xem ToolRegistry)
+| +-- Session Lease (lưu trong PostgreSQL, xem StateStore):
+| | acquire: UPDATE ... SET owner=?, fencing_token=fencing_token+1,
+| | lease_expires_at=now()+TTL
+| | WHERE session_id=? AND (owner IS NULL OR expired)
+| | renew: chỉ khi owner + fencing_token khớp
+| | Mọi thao tác ghi kiểm tra fencing_token tại nơi ghi
+| +-- Execution Budget: token, thời gian, số tool call / command
+| | Vượt budget -> terminal event status=budget_exceeded
+| +-- Admission: session thuộc identity? lease? command trùng?
+|
++-- Orchestrator (module trong server process)
+| +-- Command Handler: parse + validate envelope (JSON Schema)
+| +-- Dedupe: INSERT command (commandId UNIQUE, payloadHash)
+| | trùng ID + trùng hash -> trả kết quả cũ
+| | trùng ID + khác hash -> 409 command_id_conflict
+| +-- Session Restore: đọc event log, fold thành state
+| | (giới hạn: snapshot định kỳ nếu log dài; snapshot là cache,
+| | event log vẫn là nguồn sự thật)
+| +-- Tool Selection Data:
+| | query ToolRegistry -> lọc theo permission của identity
+| | -> construct tool definitions gửi model
+| +-- Model Request: qua ModelGateway, kèm timeout + budget
+| +-- Response Parser: text | tool_call[] | error
+| +-- Tool Call Validator:
+| | tool tồn tại? version? inputSchema (JSON Schema 2020-12)?
+| | permission? riskLevel -> approval?
+| +-- Dispatch: internal call / HTTP / MCP (xem CapabilityServer)
+| | kèm idempotencyKey = commandId + stepIndex
+| +-- Result Processing: validate outputSchema -> append event
+| +-- Loop Control: maxSteps (vd 20), maxTime, cancel flag
+| | Không mặc định vòng lặp vô hạn / autonomous loop
+| +-- Terminal: completed | failed | cancelled | budget_exceeded
+| đúng 1 terminal event cho mỗi command
+|
++-- ModelGateway
+| +-- Provider Adapter: OpenAI-compatible | Anthropic | Google | Local
+| | (chỉ implement adapter thực tế dùng; interface chung:
+| | infer(request) -> {text, toolCalls, usage, finishReason})
+| +-- Endpoint Registry: provider, baseUrl, modelId, apiKeyRef
+| | API key: biến môi trường / secret store, không commit vào repo
+| +-- Request Mapping: messages, tools schema, temperature, maxTokens
+| +-- Transport: HTTPS, streaming khi provider hỗ trợ
+| +-- Timeout + Retry: chỉ retry lỗi mạng/5xx/429, exponential backoff
+| | + jitter; không retry lỗi 4xx xác thực/schema
+| +-- Response Handling: usage tokens -> ghi vào event/budget
+| +-- Error Mapping: provider error -> errorCode nội bộ ổn định
+|
++-- ToolRegistry
+| +-- ToolDescriptor {
+| | name, version, description,
+| | inputSchema, outputSchema, // JSON Schema 2020-12
+| | permission, riskLevel, // low|medium|high
+| | timeoutMs, retryPolicy, idempotent,
+| | endpoint, transport // INTERNAL|HTTP|MCP
+| | }
+| +-- Storage: bảng PostgreSQL + cache bộ nhớ (invalidate khi update)
+| +-- Interface: register / update / get / list / resolveVersion
+| +-- Validation khi đăng ký: schema hợp lệ, name duy nhất theo version
+| +-- Lưu ý: đăng ký thành công != endpoint đang hoạt động
+| (health check endpoint là việc riêng, ghi trạng thái riêng)
+| +-- MCP Discovery (nếu dùng): tools/list -> map thành ToolDescriptor
+|
++-- PolicyEngine (module, không cần process riêng)
+| +-- Policy: {subject, resource, action, condition}
+| +-- Evaluation: RBAC + scope + risk
+| +-- Decision: permit | deny | require_approval
+| +-- Enforcement Points (3 điểm, cùng 1 hàm evaluate):
+| Gateway (route), Orchestrator (tool call),
+| CapabilityServer (trước khi thực thi)
+| +-- Approval: tạo approval record + event; chờ decision command;
+| hết hạn approval -> deny mặc định
+|
+WORKER (deployment unit [3])
+|
++-- WorkerRuntime
+| +-- Nhận workload qua bảng jobs trong PostgreSQL (đơn giản,
+| | không thêm message broker khi chưa cần):
+| | claim: SELECT ... WHERE status='queued'
+| | ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
+| | -> UPDATE status='running', lease, fencing_token+1 (1 transaction)
+| +-- Workload Types: AgentTurn | Script | Job | ToolCall | HumanTask
+| +-- Isolation theo mức rủi ro:
+| | code tin cậy: process riêng + timeout + giới hạn tài nguyên
+| | code không tin cậy: container riêng, filesystem tạm,
+| | không network mặc định, CPU/memory limit, user không phải root
+| +-- Lifecycle: created -> queued -> running
+| | -> completed | failed | cancelled
+| +-- Heartbeat renew lease khi chạy dài
+| +-- Result: exitCode, stdout/stderr (giới hạn kích thước),
+| artifactRef; ghi event qua StateStore với fencing_token
+|
++-- CapabilityServer
+| +-- Function Implementations: file, code, search, database,
+| | device, external API (chỉ implement chức năng thực tế cần)
+| +-- Invocation Interface:
+| | INTERNAL: hàm trong cùng process worker
+| | HTTP: POST endpoint, JSON in/out, timeout theo descriptor
+| | MCP: JSON-RPC 2.0; Streamable HTTP = 1 endpoint POST,
+| | response JSON hoặc SSE stream trên cùng POST
+| | LƯU Ý phiên bản: MCP 2026-07-28 bỏ protocol session,
+| | Mcp-Session-Id và Last-Event-ID resumability;
+| | bản 2025-* có các cơ chế đó. Phải chốt version khi implement,
+| | không trộn hành vi 2 phiên bản.
+| | Cursor resume của ứng dụng thuộc SSE + StateStore,
+| | không phụ thuộc MCP transport.
+| +-- Input Validation: JSON Schema + permission (kiểm tra lại,
+| | không tin kết quả kiểm tra ở Orchestrator)
+| +-- Execution Controls: timeout, cancellation, resource limits
+| +-- Idempotency: bảng execution_records(idempotencyKey UNIQUE)
+| | trùng key -> trả kết quả đã lưu, không thực thi lại
+| +-- Output: structured JSON | typed error {errorCode, retryable}
+|
++-- StateStore (deployment unit [4]: PostgreSQL)
+| +-- Tables tối thiểu:
+| | sessions(id, owner_id, org_id, created_at,
+| | lease_owner, lease_expires_at, fencing_token)
+| | commands(command_id PK, session_id, payload_hash,
+| | status, created_at)
+| | events(session_id, sequence, event_id, command_id,
+| | event_type, payload JSONB, created_at,
+| | PK(session_id, sequence))
+| | jobs(id, type, payload JSONB, status, lease_expires_at,
+| | fencing_token, attempts, created_at)
+| | tool_descriptors(name, version, descriptor JSONB,
+| | PK(name, version))
+| | execution_records(idempotency_key PK, status, result JSONB)
+| | approvals(id, session_id, command_id, status, expires_at)
+| +-- Event Append: 1 transaction:
+| | kiểm tra fencing_token + cấp sequence tăng dần + INSERT event
+| +-- Cursor Query: WHERE session_id=? AND sequence>? ORDER BY sequence
+| +-- Artifact Storage: filesystem/volume hoặc object storage;
+| | DB chỉ lưu {artifactId, path/key, mimeType, size, sha256}
+| +-- Persistent Memory: bảng structured records;
+| | vector index chỉ thêm khi có nhu cầu truy xuất ngữ nghĩa thật
+| +-- Backup: pg_dump định kỳ + kiểm tra restore; volume cho artifact
+|
++-- IdentityProvider (external / bên ngoài)
++-- OIDC Provider có sẵn; không tự viết hệ thống mật khẩu
++-- Authorization Code + PKCE cho user; Client Credentials cho service
++-- Discovery: /.well-known/openid-configuration
++-- JWKS endpoint cho Gateway verify JWT
++-- Claims dùng: sub, iss, aud, exp, org/roles/scopes
+
+================================================================
+3. DEPENDENCY MAP / BẢN ĐỒ PHỤ THUỘC
+ClientUI --HTTPS/JSON + Bearer--> Gateway
+ClientUI --SSE + Last-Event-ID--> Gateway
+Gateway --internal call-------> ControlPlane / Orchestrator
+Gateway --JWKS----------------> IdentityProvider
+Orchestrator --SQL-------------> StateStore
+Orchestrator --internal--------> ToolRegistry / PolicyEngine
+Orchestrator --internal--------> ModelGateway --HTTPS--> Model Provider
+Orchestrator --job row---------> StateStore <--claim-- WorkerRuntime
+WorkerRuntime --internal/HTTP/MCP--> CapabilityServer
+CapabilityServer --API/DB/Device--> External Systems
+Mọi module --traceparent + structured log--> stdout (thu thập sau)
+
+Quy tắc phụ thuộc:
+Client không gọi thẳng Model/Capability/DB.
+CapabilityServer không gọi Orchestrator.
+StateStore không gọi module nào (chỉ lưu trữ).
+
+================================================================
+4. DATA FLOW / LUỒNG DỮ LIỆU (1 command)
+POST command -> Gateway auth/rate-limit
+-> dedupe commandId -> lease + fencing token
+-> load events -> fold state
+-> query tools (lọc permission) -> construct definitions
+-> ModelGateway infer
+-> parse: text -> append event -> terminal
+tool_call -> validate schema/policy/risk
+-> approval nếu cần
+-> dispatch (idempotencyKey)
+-> validate output -> append event
+-> lặp tới terminal / maxSteps / budget / cancel
+-> SSE stream events theo sequence -> Client cập nhật cursor
+
+================================================================
+5. RELIABILITY / ĐỘ TIN CẬY
+Dedupe: commandId + payloadHash (UNIQUE constraint)
+Lease: TTL + renew + fencing_token kiểm tra tại nơi ghi
+(chỉ hết hạn lease là chưa đủ chống writer cũ)
+Event: append-only, sequence đơn điệu trong session, transaction
+Idempotency: execution_records theo idempotencyKey phía capability
+PostgreSQL transaction không bảo đảm exactly-once
+cho API/thiết bị bên ngoài
+Retry: chỉ thao tác idempotent hoặc có idempotencyKey;
+backoff + jitter + giới hạn attempts
+Crash: command chưa terminal + job lease hết hạn
+-> recovery: đối soát execution_records
+-> resume hoặc ghi terminal failed/recovered
+-> không tự bịa kết quả thành công
+Cancel: cancel flag trong DB; worker/model call kiểm tra định kỳ
+
+================================================================
+6. OBSERVABILITY / QUAN SÁT HỆ THỐNG
+Structured log JSON: {timestamp, level, component, sessionId,
+commandId, traceId, eventType, errorCode, durationMs}
+Trace: W3C traceparent truyền qua mọi HTTP call nội bộ/bên ngoài
+Metrics tối thiểu: request count/latency, model tokens, tool
+success/failure, job queue depth, SSE connections
+OpenTelemetry: thêm khi cần xuất trace/metrics ra hệ ngoài;
+giai đoạn đầu structured log + traceId là đủ
+
+================================================================
+7. DEPLOYMENT / TRIỂN KHAI ĐƠN GIẢN
+1 server + Docker Compose:
+services:
+proxy: reverse proxy, TLS, chỉ mở 80/443
+client: static files (hoặc proxy phục vụ trực tiếp)
+server: deployment unit [2], port nội bộ, không mở public
+worker: deployment unit [3], không mở port
+postgres: volume dữ liệu, không mở port public
+Mỗi service: restart: unless-stopped
+healthcheck; depends_on condition: service_healthy
+giới hạn memory/log rotation
+image gắn version cụ thể, không dùng latest
+Config: .env (không commit) / secret store
+Migration: chạy 1 lần trước khi server nhận traffic
+Update: build image mới -> compose up -d -> kiểm tra /readyz
+-> rollback bằng image version trước
+Backup: pg_dump + artifact volume, lịch định kỳ, test restore
+
+Chỉ tách thêm khi đo được nhu cầu:
+nhiều worker (scale ngang qua jobs SKIP LOCKED đã hỗ trợ sẵn),
+capability cách ly riêng, object storage, message broker.
+
+================================================================
+8. IMPLEMENTATION ORDER / THỨ TỰ IMPLEMENT
+PostgreSQL schema + StateStore (sessions/commands/events)
+Gateway + auth JWT/JWKS + POST command + SSE events
+Orchestrator vòng tối thiểu: text response, chưa tool
+ModelGateway 1 provider
+ToolRegistry + 1-2 CapabilityServer INTERNAL + validator
+PolicyEngine + approval cho tool risk cao
+WorkerRuntime + jobs (khi có tác vụ dài/cách ly)
+MCP/HTTP capability (khi cần tool bên ngoài)
+Observability, backup, deploy Compose
+Tiêu chí xong mỗi bước: chạy được end-to-end + test dedupe,
+cursor resume, lease fencing, terminal event duy nhất.
+
+================================================================
+9. STANDARDS / TIÊU CHUẨN ĐỐI CHIẾU
+HTTP/HTTPS/TLS : transport
+WHATWG SSE : EventSource, Last-Event-ID, reconnect
+WebSocket : 2 chiều, chỉ khi cần
+OAuth 2.0 + PKCE : authorization; OIDC: authentication
+JWT + JWKS : token format + khóa verify
+MCP + JSON-RPC 2.0 : tool interoperability (chốt version)
+JSON Schema 2020-12 : validate input/output
+PostgreSQL : transaction, row lock, SKIP LOCKED
+W3C Trace Context : traceparent propagation
+OpenTelemetry : telemetry khi cần xuất ra ngoài
+Docker Compose : deploy 1 server
+================================================================
+10. IMPLEMENTATION NOTES — DEPLOYMENT & TRANSPORT
+GHI CHÚ TRIỂN KHAI — TRIỂN KHAI & GIAO THỨC TRUYỀN
+10.1 SSE AUTHENTICATION / XÁC THỰC SSE
+Constraint / Ràng buộc:
+Native EventSource không hỗ trợ custom header.
+Constructor chỉ nhận URL và tùy chọn withCredentials.
+Không gửi được Authorization: Bearer <token>.
+Chỉ GET, không body, không đọc được HTTP status khi lỗi.
+
+Preferred / Phương án ưu tiên:
+Fetch API + ReadableStream + Bearer Token
+|
++-- Request:
+| GET /v1/sessions/{sessionId}/events
+| Authorization: Bearer <access_token>
+| Accept: text/event-stream
+| Last-Event-ID: <lastCursor>
+|
++-- Response body: ReadableStream -> TextDecoder (streaming)
+| -> buffer theo dòng trống "\n\n" -> parse từng event block:
+| id: / event: / data: (data nhiều dòng nối bằng "\n")
+| dòng bắt đầu ":" là comment/heartbeat, bỏ qua
+|
++-- Tự quản lý reconnect (EventSource tự làm, Fetch thì không):
+| - Lưu lastCursor sau mỗi event xử lý thành công
+| - Mất kết nối: chờ backoff 1s -> 2s -> 4s ... trần 30s + jitter
+| - Mỗi lần reconnect: lấy access token MỚI (không tái dùng
+| token đã capture lúc bắt đầu; token hết hạn giữa chừng
+| là nguyên nhân 401 khi reconnect)
+| - Gửi Last-Event-ID: <lastCursor>, server phát suffix
+| - Dedupe event trùng sequence phía client
+| - AbortController để hủy khi đổi session / đăng xuất
+|
++-- Xử lý status (Fetch đọc được, EventSource thì không):
+200: đọc stream
+401: refresh token 1 lần -> reconnect; vẫn 401 -> đăng nhập lại
+403: dừng, không reconnect (không có quyền với session)
+404: dừng (session không tồn tại)
+429/5xx: backoff rồi reconnect
+204: server yêu cầu dừng reconnect
+
+Alternative / Phương án khác:
+HttpOnly + Secure + SameSite Cookie + native EventSource
+(withCredentials: true)
+|
++-- Set-Cookie: __Host-session=<value>; Path=/; HttpOnly;
+| Secure; SameSite=Lax (Strict nếu không cần
+| điều hướng từ site ngoài vào trang đã đăng nhập)
++-- HttpOnly: JavaScript không đọc được giá trị cookie
+| (ngăn lấy cắp giá trị; không ngăn XSS gọi API
+| bằng chính phiên đó)
++-- Secure: chỉ gửi qua HTTPS
++-- SameSite: giảm CSRF; request thay đổi trạng thái vẫn cần
+| CSRF token hoặc kiểm tra Origin/Referer phía server
++-- Điều kiện: client và API cùng site (hoặc cấu hình CORS
+| credentials + SameSite=None; Secure khi cross-site)
++-- Chọn phương án này khi toàn bộ ứng dụng web đã dùng
+cookie session; không trộn 2 cơ chế auth cho cùng 1 API
+nếu không có lý do đặc tả rõ
+
+Prohibited / Không sử dụng:
+Access token trong URL query string (?access_token=...)
+Lý do: URL bị ghi vào access log của proxy/server, lịch sử
+trình duyệt, header Referer khi chuyển trang.
+Token đã lộ qua log phải coi như đã bị xâm phạm.
+
+Server requirements / Yêu cầu phía server cho SSE:
+
+Header: Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no (tắt buffering tại reverse proxy)
+Flush từng event ngay khi ghi; heartbeat ": ping\n\n" 15-30s
+Giới hạn thời gian sống 1 kết nối (vd 30-60 phút) rồi đóng,
+client reconnect bằng cursor; qua đó token được kiểm tra lại
+Kiểm tra quyền sở hữu session tại thời điểm kết nối
+và khi reconnect; thu hồi quyền -> đóng stream đang mở
+10.2 DEPLOYMENT UNITS / ĐƠN VỊ TRIỂN KHAI
+4 Application Units / 4 đơn vị ứng dụng:
+[1] Client
+ClientUI. Static files / mobile / desktop.
+[2] Server (6 logical modules / 6 module logic)
+Gateway + ControlPlane + Orchestrator
++ ModelGateway + ToolRegistry + PolicyEngine
+[3] Worker (2 logical modules / 2 module logic)
+WorkerRuntime + CapabilityServer
+[4] PostgreSQL (StateStore)
+Persistence + job queue + lease + event log.
+
+1 Infrastructure Component / 1 thành phần hạ tầng:
+Reverse Proxy
+
+TLS termination, chỉ mở public 80/443
+Chuyển tiếp tới client/server qua mạng nội bộ
+Tắt response buffering cho route SSE; timeout dài cho SSE
+Giới hạn kích thước body; ghi access log (không log token)
+2 External Dependencies / 2 phụ thuộc bên ngoài:
+OIDC Provider : xác thực, phát token, JWKS
+Model Provider : inference API (hoặc local inference server
+khi tự vận hành model)
+
+Tổng số process phải vận hành: 5 (proxy, client, server,
+worker, postgres). 11 logical components không đổi.
+
+10.3 IMPLEMENTATION PRINCIPLES / NGUYÊN TẮC TRIỂN KHAI
+Modular Monolith: 1 deployable, ranh giới module cứng bên trong
+(package riêng, interface rõ, không import chéo tùy tiện).
+Không tách microservice theo module logic.
+PostgreSQL đảm nhiệm persistence và job queue:
+transaction cho ghi nguyên tử; FOR UPDATE SKIP LOCKED cho
+worker claim job; lease + fencing token cho quyền sở hữu.
+Enqueue job và ghi dữ liệu nghiệp vụ trong cùng transaction
+(không có dual-write sang broker).
+SSE mặc định cho server -> client.
+WebSocket chỉ khi cần giao tiếp hai chiều liên tục
+(voice streaming, điều khiển thời gian thực).
+MCP triển khai theo phiên bản specification đã chốt,
+ghi rõ version trong tài liệu và cấu hình; không trộn
+hành vi transport giữa các phiên bản.
+Không mặc định Kubernetes, Kafka, Redis.
+Chỉ bổ sung infrastructure khi có nhu cầu đo được, ví dụ:
+Redis : cache/rate-limit ephemeral khi DB thành điểm nghẽn đo được
+Broker : throughput hàng đợi vượt khả năng PostgreSQL đo được,
+hoặc cần fan-out cho nhiều hệ tiêu thụ độc lập
+Kubernetes : nhiều node, tự phục hồi/scale theo lịch trình
+vượt khả năng 1 server + Compose đo được
+Mỗi bổ sung phải kèm: số liệu hiện tại, ngưỡng kích hoạt,
+chi phí vận hành tăng thêm.
+10.4 ENGINEERING RULES / QUY TẮC KỸ THUẬT
+Giữ nguyên 11 logical components.
+Tách biệt logical architecture và deployment topology:
+thay đổi cách đóng gói process không đổi trách nhiệm module.
+Protocol, schema và interface phải được đặc tả rõ trước khi
+implement; thay đổi interface kèm thay đổi version/schema.
+Integration test bắt buộc cho:
+deduplication : cùng commandId + payload -> 1 kết quả
+lease fencing : writer token cũ bị từ chối khi ghi
+cursor resume : ngắt SSE -> reconnect -> không mất,
+không trùng event đã xử lý
+crash recovery : kill worker/server giữa command ->
+đối soát, terminal event đúng 1
+approval : tool risk cao không chạy khi chưa duyệt
+auth : token hết hạn/sai aud/sai iss -> 401
+Deployment có:
+healthcheck (/healthz liveness, /readyz readiness)
+backup định kỳ + restore đã kiểm tra thực tế
+rollback bằng image version trước
+migration chạy trước khi nhận traffic, tương thích ngược
+1 phiên bản để rollback không cần khôi phục DB
+10.5 OBJECTIVE / MỤC TIÊU
+Giữ nguyên phân tách logic.
+Giảm số process và thành phần phải vận hành.
+Sử dụng giao thức tiêu chuẩn và hạ tầng sẵn có.
+Chỉ tăng độ phức tạp khi có yêu cầu kỹ thuật và số liệu.
+================================================================
+11. IMPLEMENTATION CONFORMANCE ENFORCEMENT
+CƯỠNG CHẾ IMPLEMENTATION ĐÚNG THIẾT KẾ
+11.1 PRINCIPLE / NGUYÊN TẮC
+[STRIPPED 65 bytes]rchitecture defines. Implementation conforms.
+Kiến trúc định nghĩa. Implementation tuân thủ.
+
+Architecture / Design = chuẩn đúng / sai
+Implementation = đối tượng bị xét đúng / sai
+Programming Language = phương tiện thực thi, không phải chuẩn
+Test = công cụ kiểm tra, không phải chuẩn
+Specification document = văn bản ghi thiết kế, không tự
+làm implementation thành đúng
+
+Quy tắc xét:
+Implementation lệch thiết kế -> implementation sai.
+Không xét ngược: không sửa thiết kế để hợp thức hóa
+implementation đã viết lệch, trừ khi có quyết định
+thay đổi thiết kế riêng, ghi rõ, duyệt riêng.
+
+Có đặc tả != implementation đúng
+Có test != implementation đúng
+Test đạt != implementation đúng toàn bộ thiết kế
+Chạy được != đúng thiết kế
+
+11.2 LANGUAGE NEUTRALITY / KHÔNG PHỤ THUỘC NGÔN NGỮ
+[STRIPPED 66 bytes]ùng ngôn ngữ nào cũng phải làm đúng thiết kế:
+
+11 logical components giữ nguyên trách nhiệm và ranh giới,
+bất kể ngôn ngữ có framework / thư viện nào.
+Interface, schema, protocol, thứ tự luồng, điều kiện
+nguyên tử, điểm kiểm tra, biên transaction, trạng thái
+và chuyển trạng thái: giữ nguyên như thiết kế.
+Tính năng sẵn có của ngôn ngữ / framework / ORM /
+thư viện không được phép thay đổi hành vi đã thiết kế.
+Ví dụ cấm:
+ORM tự mở transaction bao quanh lời gọi bên ngoài
+-> lệch biên transaction đã thiết kế -> sai.
+Framework tự retry request không idempotent
+-> lệch chính sách retry đã thiết kế -> sai.
+Thư viện SSE tự reconnect không gửi cursor
+-> lệch giao thức resume đã thiết kế -> sai.
+Hàng đợi của framework thay cho job queue đã thiết kế
+-> lệch thành phần và trách nhiệm -> sai.
+Không viện dẫn lý do: ngôn ngữ không hỗ trợ,
+framework mặc định như vậy, thư viện không có,
+phần cứng / hệ điều hành hành xử khác.
+Gặp giới hạn đó: implementation phải tự thực hiện
+đúng thiết kế bằng cơ chế sẵn có, hoặc dừng và báo
+lệch thiết kế để xử lý ở tầng thiết kế.
+Cấm tự ý đi đường khác rồi coi là tương đương.
+11.3 CONFORMANCE OBLIGATION / NGHĨA VỤ TUÂN THỦ TỪNG CHI TIẾT
+[STRIPPED 65 bytes]ỗi chi tiết thiết kế là nghĩa vụ implementation,
+không phải gợi ý. Gồm tối thiểu:
+[A] SQL lease acquisition
+Đúng thiết kế: acquire nguyên tử có điều kiện,
+đúng 1 owner tại 1 thời điểm, hết hạn mới acquire lại,
+renew thất bại thì dừng ghi.
+Lệch bất kỳ điểm nào -> sai, kể cả khi chạy được.
+[B] Fencing tại từng write path
+Đúng thiết kế: mọi đường ghi đều bị chặn khi token cũ.
+Thiếu 1 đường ghi -> sai toàn bộ thuộc tính fencing.
+[C] Parser SSE
+Đúng thiết kế: nhận đúng event qua mọi cách cắt chunk,
+đúng cursor, đúng resume không mất / không trùng.
+Parse đúng trường hợp thường, sai trường hợp cắt chunk
+-> sai.
+[D] Transaction boundary
+Đúng thiết kế: ghi đúng nhóm, commit đúng điểm,
+không gọi bên ngoài trong transaction đang mở.
+Commit sớm / muộn hơn thiết kế -> sai.
+[E] Recovery state machine
+Đúng thiết kế: chỉ chuyển trạng thái theo bảng đã định,
+terminal là terminal, chưa rõ kết quả thì unknown,
+không tự ghi completed.
+Tự thêm chuyển trạng thái ngoài thiết kế -> sai.
+
+Tiêu chuẩn đúng là khớp thiết kế tại mọi điểm,
+không phải khớp phần lớn, không phải đạt mục đích
+bằng cách khác chưa được duyệt.
+
+11.4 ROLE OF SPECIFICATION AND TEST
+VAI TRÒ CỦA ĐẶC TẢ VÀ TEST
+[STRIPPED 65 bytes]ặc tả: ghi lại thiết kế để implementation đối chiếu.
+Đặc tả tồn tại không làm code đúng.
+Đặc tả ghi thiếu / ghi sai: xử lý ở tầng thiết kế,
+không lấy đó làm quyền implement lệch phần đã rõ.
+
+Test: kiểm tra implementation có lệch thiết kế hay không.
+
+Test viết theo thiết kế, không viết theo hành vi
+hiện tại của code. Test khớp code nhưng lệch thiết kế
+là test sai.
+Test đạt chỉ chứng minh: các trường hợp đã kiểm tra
+không phát hiện lệch. Không chứng minh toàn bộ
+implementation đúng thiết kế.
+Test không đạt: implementation sai, hoặc test sai
+so với thiết kế. Đối chiếu thiết kế để phân xử,
+không mặc định sửa test cho xanh.
+Không có test cho 1 chi tiết: chi tiết đó vẫn bắt buộc
+đúng thiết kế. Thiếu test không giảm nghĩa vụ,
+chỉ giảm khả năng phát hiện sai.
+11.5 ENFORCEMENT / CƠ CHẾ CƯỠNG CHẾ
+[STRIPPED 66 bytes]rước khi viết code:
+[ ] Bảng đối chiếu: từng thành phần thiết kế ->
+module / file implementation tương ứng.
+[ ] Bảng đối chiếu: từng interface / schema / protocol ->
+điểm thực thi trong code.
+[ ] Danh sách điểm bắt buộc: lease, fencing từng
+write path, parser SSE, transaction boundary,
+recovery state machine -> vị trí code chịu trách nhiệm.
+
+Trong khi viết code:
+[ ] Không thêm thành phần, không gộp thành phần,
+không chuyển trách nhiệm giữa các thành phần.
+[ ] Không đổi thứ tự luồng, điều kiện, điểm kiểm tra,
+điểm commit so với thiết kế.
+[ ] Mọi hành vi mặc định của ngôn ngữ / framework /
+thư viện chạm vào luồng đã thiết kế: phải kiểm tra
+và tắt / ghi đè nếu lệch thiết kế.
+
+Trước khi merge / deploy:
+[ ] Rà soát code đối chiếu thiết kế từng mục 11.3,
+ghi kết quả từng mục: khớp / lệch.
+[ ] Có mục lệch: sửa implementation cho khớp.
+Không merge kèm ghi chú "tạm thời lệch".
+[ ] Test đối chiếu thiết kế chạy thực tế, kết quả
+đính kèm. Test đạt không thay thế rà soát khớp
+thiết kế ở trên.
+[ ] Thay đổi thiết kế (nếu có): văn bản riêng, lý do,
+phạm vi ảnh hưởng, duyệt trước khi code theo
+thiết kế mới.
+
+11.6 PROHIBITED JUSTIFICATIONS / LÝ DO BỊ CẤM
+[STRIPPED 66 bytes]ấm dùng các lý do sau để giữ implementation lệch thiết kế:
+
+Ngôn ngữ / framework / thư viện mặc định như vậy.
+Cách này chạy được / nhanh hơn / phổ biến hơn.
+Test vẫn đạt.
+Đã có đặc tả ghi rồi.
+Phần cứng / hệ điều hành / mạng hành xử như vậy.
+Tương đương về mục đích.
+Sau này sửa.
+Kết luận cưỡng chế:
+Kiến trúc thế nào, lập trình phải thế đó.
+Dùng ngôn ngữ nào, cũng phải đúng thiết kế đó.
+Lệch thiết kế là sai, không có ngoại lệ tự phong.
