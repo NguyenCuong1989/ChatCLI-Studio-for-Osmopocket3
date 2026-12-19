@@ -1,8 +1,9 @@
-import { ChatCLICore } from '../chatcli/core/index.ts';
+import { ChatCLICore, type ErrorCode, type PipelineStage } from '../chatcli/core/index.ts';
 import { DOMAIN_BLUEPRINTS } from '../constants.ts';
 import type {
   DomainId,
   LeftTabId,
+  ModalTabId,
   PreviewSurface,
   RightTabId,
   StudioState,
@@ -11,9 +12,9 @@ import type {
 import type { StudioCapabilityEngine } from './capabilityEngine.ts';
 import { drawLivePreviewFrame } from './canvasPreview.ts';
 import { ChatCLIPanel } from './chatCliPanel.ts';
+import { WorkspacePanel } from './workspacePanel.ts';
 
 type MobilePane = 'tools' | 'viewport' | 'right' | 'timeline';
-type ModalTab = 'registry' | 'blueprint' | 'adapter';
 
 const TAB_ICONS: Record<LeftTabId, string> = {
   media: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-5 4 4 3-3 6 6"/></svg>`,
@@ -44,13 +45,12 @@ export class StudioUIController {
   private engine: StudioCapabilityEngine;
   private chatCore: ChatCLICore;
   private chatPanel: ChatCLIPanel;
+  private workspacePanel: WorkspacePanel;
   private chatMounted = false;
+  private workspaceMounted = false;
   private root: HTMLElement;
-  private rightTab: RightTabId = 'chat';
   private mobilePane: MobilePane = 'viewport';
   private mediaSearch = '';
-  private modalOpen = false;
-  private modalTab: ModalTab = 'registry';
   private capSearch = '';
   private capGroupFilter = 'all';
   private toastMsg = '';
@@ -67,9 +67,8 @@ export class StudioUIController {
     if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
       e.preventDefault();
       this.engine.execute('system.stop', {}, 'keyboard');
-    } else if (e.code === 'Escape' && this.modalOpen) {
-      this.modalOpen = false;
-      this.renderModal();
+    } else if (e.code === 'Escape' && this.engine.getState().workspace.modalOpen) {
+      this.engine.execute('workspace.set_modal', { open: false }, 'keyboard');
     }
   };
 
@@ -79,7 +78,14 @@ export class StudioUIController {
     this.chatCore = new ChatCLICore({
       executeStudioCapability: (capabilityId, input) => {
         const out = this.engine.execute(capabilityId, input, 'agent');
-        return { ok: out.ok, result: out.result, error: out.error };
+        return {
+          ok: out.ok,
+          result: out.result,
+          error: out.error,
+          code: out.errorCode as ErrorCode | undefined,
+          stage: out.stage as PipelineStage | undefined,
+          module_slot: out.moduleSlot,
+        };
       },
       listStudioCapabilities: () =>
         this.engine.getCapabilities().map((c) => ({
@@ -111,6 +117,10 @@ export class StudioUIController {
       () => this.engine.getState().workspace.domain,
       (msg) => this.showToast(msg)
     );
+    this.workspacePanel = new WorkspacePanel(
+      () => this.engine.getState(),
+      (msg) => this.showToast(msg)
+    );
     this.mountShell();
     this.bindStaticEvents();
     this.unsubscribe = this.engine.subscribe(() => this.renderAll());
@@ -134,6 +144,7 @@ export class StudioUIController {
   }
 
   dispose() {
+    this.workspacePanel.dispose();
     this.chatPanel.dispose();
     this.chatCore.dispose();
     this.unsubscribe?.();
@@ -297,6 +308,7 @@ export class StudioUIController {
           <aside class="right-area">
             <div class="right-tabs">
               <button type="button" class="r-tab" data-rtab="chat">ChatCLI</button>
+              <button type="button" class="r-tab" data-rtab="workspace">Workspace</button>
               <button type="button" class="r-tab" data-rtab="inspector">Inspector</button>
               <button type="button" class="r-tab" data-rtab="trace">API Trace</button>
             </div>
@@ -377,26 +389,26 @@ export class StudioUIController {
     });
 
     this.root.querySelector('#btn-open-caps')!.addEventListener('click', () => {
-      this.modalOpen = true;
-      this.renderModal();
+      this.engine.execute('workspace.set_modal', { open: true }, 'ui');
     });
 
     this.root.querySelector('#btn-close-modal')!.addEventListener('click', () => {
-      this.modalOpen = false;
-      this.renderModal();
+      this.engine.execute('workspace.set_modal', { open: false }, 'ui');
     });
 
     this.root.querySelector('#cap-modal')!.addEventListener('click', (e) => {
       if (e.target === e.currentTarget) {
-        this.modalOpen = false;
-        this.renderModal();
+        this.engine.execute('workspace.set_modal', { open: false }, 'ui');
       }
     });
 
     this.root.querySelectorAll<HTMLButtonElement>('#modal-tabs [data-mtab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.modalTab = btn.dataset.mtab as ModalTab;
-        this.renderModal();
+        this.engine.execute(
+          'workspace.set_modal',
+          { open: true, tab: btn.dataset.mtab as ModalTabId },
+          'ui'
+        );
       });
     });
 
@@ -408,9 +420,11 @@ export class StudioUIController {
         'ui'
       );
       if (out.ok) {
-        this.rightTab = 'inspector';
-        this.renderRightPanel(this.engine.getState());
+        this.engine.execute('workspace.set_right_tab', { tab: 'inspector' }, 'ui');
         this.showToast('Export completed');
+      } else {
+        this.engine.execute('workspace.set_right_tab', { tab: 'trace' }, 'ui');
+        this.showToast(`${out.errorCode || 'ERROR'} [${out.stage || 'external_module'}]: ${out.moduleSlot || out.error}`);
       }
     });
 
@@ -505,8 +519,11 @@ export class StudioUIController {
     // Right panel tabs
     this.root.querySelectorAll<HTMLButtonElement>('.right-tabs [data-rtab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.rightTab = btn.dataset.rtab as RightTabId;
-        this.renderRightPanel(this.engine.getState());
+        this.engine.execute(
+          'workspace.set_right_tab',
+          { tab: btn.dataset.rtab as RightTabId },
+          'ui'
+        );
       });
     });
 
@@ -551,7 +568,7 @@ export class StudioUIController {
     this.renderControlDeck(state);
     this.renderTimeline(state);
     this.renderRightPanel(state);
-    if (this.modalOpen) this.renderModal();
+    this.renderModal();
   }
 
   private renderTopBar(state: StudioState) {
@@ -920,20 +937,24 @@ export class StudioUIController {
   }
 
   private renderRightPanel(state: StudioState) {
+    const rightTab = state.workspace.rightTab;
     this.root.querySelectorAll<HTMLButtonElement>('.right-tabs [data-rtab]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.rtab === this.rightTab);
+      b.classList.toggle('active', b.dataset.rtab === rightTab);
     });
 
     const box = this.root.querySelector('#right-content')!;
     const bp = DOMAIN_BLUEPRINTS[state.workspace.domain];
     this.chatPanel.syncDomain(state.workspace.domain);
 
-    if (this.rightTab !== 'chat' && this.chatMounted) {
+    if (rightTab !== 'chat' && this.chatMounted) {
       this.chatMounted = false;
       this.chatPanel.unmount();
     }
+    if (rightTab !== 'workspace' && this.workspaceMounted) {
+      this.workspaceMounted = false;
+    }
 
-    if (this.rightTab === 'inspector') {
+    if (rightTab === 'inspector') {
       const clip = state.timeline.clips.find((c) => c.id === state.timeline.selectedClipId);
       box.innerHTML = `
         <div class="kv-group">
@@ -963,27 +984,25 @@ export class StudioUIController {
             : ''
         }
         ${
-          state.exportJob.status === 'completed'
+          state.exportJob.status === 'failed'
             ? `
           <div class="kv-group">
-            <div class="section-heading" style="color:var(--success);">Last Export Completed</div>
-            <div class="kv-row"><span class="kv-key">Output</span><span class="kv-val">${esc(state.exportJob.outputPath)}</span></div>
-            <div class="kv-row"><span class="kv-key">Profile</span><span class="kv-val">${esc(state.exportJob.resolution)} · ${state.exportJob.fps}fps · ${esc(state.exportJob.format)}</span></div>
+            <div class="section-heading" style="color:var(--danger);">Export Not Imported</div>
+            <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">MODULE_NOT_IMPORTED</span></div>
+            <div class="kv-row"><span class="kv-key">Slot</span><span class="kv-val">encoders/ffmpeg-webcodecs</span></div>
           </div>`
             : ''
         }
         <button type="button" id="btn-ins-blueprint" class="btn">Inspect Template Blueprint JSON</button>
       `;
       box.querySelector('#btn-ins-blueprint')?.addEventListener('click', () => {
-        this.modalOpen = true;
-        this.modalTab = 'blueprint';
-        this.renderModal();
+        this.engine.execute('workspace.set_modal', { open: true, tab: 'blueprint' }, 'ui');
       });
-    } else if (this.rightTab === 'trace') {
+    } else if (rightTab === 'trace') {
       const logs = this.engine.getLogs();
       box.innerHTML =
         logs.length === 0
-          ? `<div class="section-sub">No capability signals dispatched yet. Interact with any control to see live API traces.</div>`
+          ? `<div class="section-sub">No capability signals dispatched yet. Interact with any control or send a ChatCLI command to inspect live pipeline traces.</div>`
           : logs
               .slice(0, 35)
               .map(
@@ -991,9 +1010,10 @@ export class StudioUIController {
               <div class="trace-entry">
                 <div class="trace-head">
                   <span class="trace-cap">${esc(l.capabilityId)}</span>
-                  <span class="${l.status === 'verified' ? 'trace-status-ok' : 'trace-status-fail'}">${l.status}</span>
+                  <span class="${l.status === 'verified' ? 'trace-status-ok' : 'trace-status-fail'}">${esc(l.errorCode || l.status)}</span>
                 </div>
-                <div class="trace-meta">${esc(l.source)} · ${l.durationMs}ms · ${new Date(l.timestamp).toLocaleTimeString()}</div>
+                <div class="trace-meta">${esc(l.source)}${l.stage ? ` · stage=${esc(l.stage)}` : ''}${l.moduleSlot ? ` · ${esc(l.moduleSlot)}` : ''} · ${l.durationMs}ms · ${new Date(l.timestamp).toLocaleTimeString()}</div>
+                ${l.error ? `<div class="trace-meta" style="color:var(--danger);margin-top:3px;">${esc(l.error)}</div>` : ''}
                 ${
                   Object.keys(l.input || {}).length > 0
                     ? `<pre class="trace-json">${esc(JSON.stringify(l.input))}</pre>`
@@ -1003,6 +1023,12 @@ export class StudioUIController {
             `
               )
               .join('');
+    } else if (rightTab === 'workspace') {
+      if (!this.workspaceMounted) {
+        this.workspacePanel.mount(box as HTMLElement);
+        this.workspaceMounted = true;
+      }
+      return;
     } else {
       // Mount persistent adaptive ChatCLIPanel once so streaming/replay never resets on slider ticks
       if (!this.chatMounted) {
@@ -1014,22 +1040,23 @@ export class StudioUIController {
   }
 
   private renderModal() {
+    const ws = this.engine.getState().workspace;
     const modal = this.root.querySelector('#cap-modal')!;
-    modal.classList.toggle('hidden', !this.modalOpen);
-    if (!this.modalOpen) return;
+    modal.classList.toggle('hidden', !ws.modalOpen);
+    if (!ws.modalOpen) return;
 
     this.root.querySelectorAll<HTMLButtonElement>('#modal-tabs [data-mtab]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.mtab === this.modalTab);
+      btn.classList.toggle('active', btn.dataset.mtab === ws.modalTab);
     });
 
     const caps = this.engine.getCapabilities();
     const executedCount = caps.filter((c) => c.executed).length;
-    const verifiedCount = caps.filter((c) => c.verified).length;
+    const failedCount = caps.filter((c) => c.failed).length;
     this.root.querySelector('#modal-stats')!.textContent =
-      `${caps.length} total · ${executedCount} run · ${verifiedCount} verified`;
+      `${caps.length} total · ${executedCount} run · ${failedCount} failed`;
 
     const body = this.root.querySelector('#modal-body')!;
-    if (this.modalTab === 'registry') {
+    if (ws.modalTab === 'registry') {
       const groups = ['all', ...Array.from(new Set(caps.map((c) => c.group)))];
       const q = this.capSearch.trim().toLowerCase();
       const filtered = caps.filter((c) => {
@@ -1057,7 +1084,7 @@ export class StudioUIController {
               </div>
               <div class="cap-actions">
                 <span class="mono" style="font-size:11px;color:${c.verified ? 'var(--success)' : c.failed ? 'var(--danger)' : 'var(--muted)'};">${c.verificationStatus}</span>
-                <button type="button" class="btn btn-sm" data-test-cap="${esc(c.id)}">Test</button>
+                <button type="button" class="btn btn-sm" data-copy-cmd="/${esc(c.id)}">Copy CLI</button>
               </div>
             </div>
           `
@@ -1079,17 +1106,22 @@ export class StudioUIController {
         this.capGroupFilter = (e.target as HTMLSelectElement).value;
         this.renderModal();
       });
-      body.querySelectorAll<HTMLButtonElement>('[data-test-cap]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const cap = caps.find((c) => c.id === btn.dataset.testCap);
-          this.engine.execute(btn.dataset.testCap!, cap?.sampleInput || {}, 'api');
+      body.querySelectorAll<HTMLButtonElement>('[data-copy-cmd]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const cmd = btn.dataset.copyCmd || '';
+          try {
+            await navigator.clipboard.writeText(cmd);
+            this.showToast(`Copied ${cmd} — run it via ChatCLI`);
+          } catch {
+            this.showToast(cmd);
+          }
         });
       });
-    } else if (this.modalTab === 'blueprint') {
+    } else if (ws.modalTab === 'blueprint') {
       const json = this.engine.exportBlueprintJson();
       body.innerHTML = `
         <div class="list-item-row" style="margin-bottom:10px;">
-          <span class="section-sub">Clone-ready JSON schema defining all capabilities for this domain template.</span>
+          <span class="section-sub">Clone-ready JSON schema defining all capabilities for this domain.</span>
           <button type="button" id="btn-copy-bp" class="btn btn-primary btn-sm">Copy JSON</button>
         </div>
         <pre class="code-preview">${esc(json)}</pre>
@@ -1106,14 +1138,14 @@ export class StudioUIController {
       const cfg = this.engine.getState().apiConfig;
       body.innerHTML = `
         <div class="section-sub" style="margin-bottom:12px;">
-          Connect ChatCLI-Studio to a production REST/WebSocket endpoint or stay in local deterministic template mode.
+          Configure endpoint settings for a real REST adapter. Remote mode reports NOT_CONNECTED until adapters/remote-rest is imported.
         </div>
         <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;">
           <label class="slider-field">
             <span class="slider-label">Execution Mode</span>
             <select id="sel-api-mode" class="select">
-              <option value="local" ${cfg.mode === 'local' ? 'selected' : ''}>Local Simulator (Browser State)</option>
-              <option value="remote" ${cfg.mode === 'remote' ? 'selected' : ''}>Remote REST Adapter (Production API)</option>
+              <option value="local" ${cfg.mode === 'local' ? 'selected' : ''}>In-App Runtime (Browser State)</option>
+              <option value="remote" ${cfg.mode === 'remote' ? 'selected' : ''}>Remote REST Adapter (Not Imported Yet)</option>
             </select>
           </label>
           <label class="slider-field">
@@ -1134,12 +1166,12 @@ export class StudioUIController {
         const mode = body.querySelector<HTMLSelectElement>('#sel-api-mode')!.value;
         const baseUrl = body.querySelector<HTMLInputElement>('#inp-api-url')!.value;
         const apiKeyHeader = body.querySelector<HTMLInputElement>('#inp-api-header')!.value;
-        this.engine.execute('workspace.configure_api', { mode, baseUrl, apiKeyHeader }, 'ui');
-        this.showToast('Adapter settings saved');
+        const out = this.engine.execute('workspace.configure_api', { mode, baseUrl, apiKeyHeader }, 'ui');
+        this.showToast(out.ok ? 'Adapter settings saved' : `${out.errorCode}: ${out.moduleSlot}`);
       });
       body.querySelector('#btn-reset-ws')?.addEventListener('click', () => {
         this.engine.execute('project.reset', {}, 'ui');
-        this.showToast('Workspace reset to default template');
+        this.showToast('Workspace reset to initial state');
       });
     }
   }

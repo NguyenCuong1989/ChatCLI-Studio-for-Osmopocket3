@@ -1,0 +1,225 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidDomain(domain) {
+      return domain in ['media', 'healthcare', 'finance', 'education'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (no existing()/diff() inside helpers)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'preferredDomain', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'displayName', 'preferredDomain', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.preferredDomain is string
+        && isValidDomain(data.preferredDomain)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudioSnapshot(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'domain', 'note', 'cameraSummary', 'clipCount', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'domain', 'note', 'cameraSummary', 'clipCount', 'status', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.domain is string
+        && isValidDomain(data.domain)
+        && data.note is string
+        && data.note.size() <= 500
+        && data.cameraSummary is string
+        && data.cameraSummary.size() <= 240
+        && data.clipCount is number
+        && data.clipCount >= 0
+        && data.clipCount <= 10000
+        && data.status is string
+        && data.status in ['active', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceBookmark(data, userId) {
+      return data.keys().hasAll(['ownerId', 'kind', 'externalId', 'title', 'mimeType', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'kind', 'externalId', 'title', 'mimeType', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.kind is string
+        && data.kind in ['drive', 'sheet', 'task', 'chat']
+        && data.externalId is string
+        && data.externalId.size() >= 1
+        && data.externalId.size() <= 200
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.mimeType is string
+        && data.mimeType.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId} — Private Profile (PII isolated to owner)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isOwner(userId)
+        && isValidId(userId)
+        && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredDomain', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt'])
+        );
+
+      allow delete: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && existing().ownerId == request.auth.uid;
+
+      // -----------------------------------------------------------------------
+      // /users/{userId}/snapshots/{snapshotId} — Studio Cloud Snapshots
+      // -----------------------------------------------------------------------
+      match /snapshots/{snapshotId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(snapshotId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(snapshotId)
+          && isOwner(userId)
+          && isValidStudioSnapshot(incoming(), userId)
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(snapshotId)
+          && isOwner(userId)
+          && isValidStudioSnapshot(incoming(), userId)
+          && existing().status != 'archived'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().status == 'active'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'note', 'cameraSummary', 'clipCount', 'domain', 'updatedAt']))
+            || (incoming().status == 'archived'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          )
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(snapshotId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // /users/{userId}/workspaceItems/{itemId} — Pinned Workspace Bookmarks
+      // -----------------------------------------------------------------------
+      match /workspaceItems/{itemId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && isValidWorkspaceBookmark(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

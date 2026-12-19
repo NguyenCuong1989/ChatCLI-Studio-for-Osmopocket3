@@ -385,6 +385,9 @@ export function createInitialState(domain: DomainId = 'media'): StudioState {
     workspace: {
       domain,
       activeTab: 'media',
+      rightTab: 'chat',
+      modalOpen: false,
+      modalTab: 'registry',
       viewportMode: 'camera',
       previewSurface: '3d-rig',
       inspectorContext: 'camera',

@@ -240,7 +240,7 @@ export function buildTaskMarkdown(ctx: TaskMarkdownContext): string {
     lines.push(`- Plan ID: \`${ctx.latestPlan.plan_id}\` (updated ${ctx.latestPlan.updated_at})`);
     for (const t of ctx.latestPlan.tasks) {
       const box = t.status === 'completed' ? 'x' : t.status === 'failed' ? '!' : ' ';
-      lines.push(`- [${box}] (${t.status}) ${t.description}`);
+      lines.push(`- [${box}] (${t.status}) ${t.description}${t.result ? ` — ${t.result}` : ''}`);
     }
   } else {
     lines.push('- Single-step task (no `plan.updated` snapshot required).');
@@ -251,8 +251,11 @@ export function buildTaskMarkdown(ctx: TaskMarkdownContext): string {
     lines.push('- No tool calls recorded.');
   } else {
     for (const r of relevantTools) {
+      const stagePart = r.result?.stage ? ` · stage=${r.result.stage}` : '';
+      const codePart = r.result?.code ? ` · code=${r.result.code}` : '';
+      const slotPart = r.result?.module_slot ? ` · slot=${r.result.module_slot}` : '';
       lines.push(
-        `- \`${r.tool_name}\` [${r.effect} · ${r.idempotent ? 'idempotent' : 'non-idempotent'}] -> **${r.status}**${r.error ? ` (error: ${r.error})` : ''}`
+        `- \`${r.tool_name}\` [${r.effect} · ${r.idempotent ? 'idempotent' : 'non-idempotent'}${stagePart}${codePart}${slotPart}] -> **${r.status}**${r.error ? ` (error: ${r.error.replaceAll('\n', ' ')})` : ''}`
       );
     }
   }

@@ -266,6 +266,7 @@ export class ChatCLIOrchestrator {
           this.events.notifyCommitted(persisted.events);
           this.finalizeTurn(turn_id, 'failed', {
             code: 'INVALID_CONTINUE',
+            stage: 'llm',
             message: 'Model returned continue disposition with empty tool_calls.',
           });
           return;
@@ -307,12 +308,14 @@ export class ChatCLIOrchestrator {
               content: `Budget exceeded (iter ${iteration}/${budget.max_iterations}, tokens ${totalTokens}/${budget.max_tokens}, cost $${turnNow.usage.cost.toFixed(4)}/$${budget.max_cost})`,
               is_error: true,
               code: 'BUDGET_EXCEEDED',
+              stage: 'orchestrator',
             };
             const done = this.store.recordToolCompleted(input.session_id, turn_id, call, compensated);
             this.events.notifyCommitted(done.events);
           }
           this.finalizeTurn(turn_id, 'failed', {
             code: 'BUDGET_EXCEEDED',
+            stage: 'orchestrator',
             message: 'Execution exceeded post-response turn budget.',
           });
           return;
@@ -356,6 +359,7 @@ export class ChatCLIOrchestrator {
       const maybeCode = (err as { code?: string } | null)?.code;
       this.finalizeTurn(turn_id, 'failed', {
         code: maybeCode === 'PROVIDER_ERROR' ? 'PROVIDER_ERROR' : 'TOOL_EXCEPTION',
+        stage: maybeCode === 'PROVIDER_ERROR' ? 'llm' : 'orchestrator',
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -413,7 +417,13 @@ export class ChatCLIOrchestrator {
   private finalizeTurn(
     turn_id: string,
     state: 'completed' | 'failed' | 'aborted',
-    error?: { code: NonNullable<ReturnType<ChatCLIStore['getTurn']>>['error'] extends undefined ? never : NonNullable<NonNullable<ReturnType<ChatCLIStore['getTurn']>>['error']>['code']; message: string }
+    error?: {
+      code: NonNullable<ReturnType<ChatCLIStore['getTurn']>>['error'] extends undefined
+        ? never
+        : NonNullable<NonNullable<ReturnType<ChatCLIStore['getTurn']>>['error']>['code'];
+      stage?: 'orchestrator' | 'llm' | 'tool' | 'ui_bridge' | 'external_module';
+      message: string;
+    }
   ): void {
     const committed = this.store.transitionTurn(turn_id, state, error ? { error } : undefined);
     this.events.flushToolOutputs(turn_id);

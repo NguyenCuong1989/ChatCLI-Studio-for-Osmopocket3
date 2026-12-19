@@ -183,9 +183,22 @@ function tokenizeCommandLine(raw: string): string[] {
   return out;
 }
 
-function isToolOutputError(content: string): boolean {
+interface NormalizedToolLog {
+  call_id: string;
+  tool_name: string;
+  ok: boolean;
+  error_code?: string;
+  stage?: string;
+  module_slot?: string;
+  key_metrics: string[];
+  summary_line: string;
+}
+
+function isToolOutputError(content: string, msg?: MessageRecord): boolean {
+  if (typeof msg?.is_error === 'boolean') return msg.is_error;
   if (!content) return true;
   if (/^\[ERR\]/m.test(content)) return true;
+  if (/MODULE_NOT_IMPORTED|NOT_CONNECTED/.test(content)) return true;
   if (/RESULT:\s*[1-9]\d*\s+ERR/.test(content)) return true;
   return (
     content.includes('Unknown tool:') ||
@@ -195,6 +208,7 @@ function isToolOutputError(content: string): boolean {
     content.includes('Device is disconnected') ||
     content.includes('Invalid path') ||
     content.includes('Invalid tab') ||
+    content.includes('Invalid right tab') ||
     content.includes('Invalid viewport mode') ||
     content.includes('Invalid surface') ||
     content.includes('Invalid arguments schema') ||
@@ -202,6 +216,126 @@ function isToolOutputError(content: string): boolean {
     content.includes('Cancelled') ||
     /^Error:/m.test(content)
   );
+}
+
+function extractMetrics(rawData: unknown, content: string): string[] {
+  const out: string[] = [];
+  if (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) {
+    const obj = rawData as Record<string, unknown>;
+    const scalarEntries = Object.entries(obj)
+      .filter(([, v]) => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
+      .slice(0, 4);
+    for (const [k, v] of scalarEntries) {
+      out.push(`${k}=${String(v)}`);
+    }
+  }
+  if (out.length === 0 && content) {
+    const lines = content.split('\n').map((l) => l.trim()).filter(Boolean);
+    const interesting = lines.filter(
+      (l) =>
+        l.startsWith('[ARCH]') ||
+        l.startsWith('[DIAG]') ||
+        l.startsWith('RESULT:') ||
+        l.startsWith('[ERR]') ||
+        l.startsWith('Error:') ||
+        l.startsWith('module_slot=') ||
+        l.startsWith('stage=')
+    );
+    if (interesting.length > 0) {
+      out.push(...interesting.slice(0, 3));
+    } else if (lines[0]) {
+      out.push(lines[0].slice(0, 110));
+    }
+  }
+  return out;
+}
+
+function normalizeToolMessage(call: ToolCall | undefined, msg: MessageRecord | undefined): NormalizedToolLog {
+  const tool_name = msg?.tool_name || call?.name || 'unknown_tool';
+  const content = msg?.content || '';
+  const ok = Boolean(msg) && !isToolOutputError(content, msg);
+  const error_code = msg?.error_code || (content.includes('MODULE_NOT_IMPORTED') ? 'MODULE_NOT_IMPORTED' : content.includes('NOT_CONNECTED') ? 'NOT_CONNECTED' : undefined);
+  const stage = msg?.stage || (error_code === 'MODULE_NOT_IMPORTED' ? 'external_module' : undefined);
+  const module_slot = msg?.module_slot;
+  const key_metrics = extractMetrics(msg?.raw_data, content);
+
+  let summary_line: string;
+  if (!ok) {
+    const metaParts = [
+      stage ? `stage=${stage}` : '',
+      error_code ? `code=${error_code}` : 'ERR',
+      module_slot ? `slot=${module_slot}` : '',
+    ].filter(Boolean);
+    const firstReason = content
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l && !l.startsWith('[ERR]') && !l.startsWith('stage=') && !l.startsWith('module_slot=') && !l.startsWith('tool='));
+    summary_line = `[${metaParts.join(' · ')}]${firstReason ? ` ${firstReason.slice(0, 100)}` : ''}`;
+  } else {
+    summary_line = key_metrics.join(', ').slice(0, 120) || 'ok';
+  }
+
+  return {
+    call_id: call?.call_id || msg?.tool_call_id || '',
+    tool_name,
+    ok,
+    error_code,
+    stage,
+    module_slot,
+    key_metrics,
+    summary_line,
+  };
+}
+
+function describeToolLabel(name: string, args: Record<string, unknown>): string {
+  const map: Record<string, string> = {
+    'modules.list': 'Liệt kê toàn bộ module & slot còn thiếu',
+    'diagnostics.scan': 'Rà soát lỗi và kiểm tra sức khỏe pipeline',
+    'studio.inspect': 'Kiểm tra trạng thái studio hiện tại',
+    'fs.list': 'Liệt kê tệp trong workspace ảo',
+    'fs.read': `Đọc tệp ${String(args.path || '')}`.trim(),
+    'fs.write': `Ghi tệp ${String(args.path || '')}`.trim(),
+    'shell.exec': `Chạy lệnh chẩn đoán "${String(args.command || '')}"`,
+    'system.stop': 'Dừng khẩn cấp toàn bộ tác vụ',
+    'workspace.switch_domain': `Đổi domain sang ${String(args.domain || '')}`.trim(),
+    'workspace.set_theme': `Đổi giao diện ${String(args.theme || 'toggle')}`.trim(),
+    'workspace.switch_tab': `Mở công cụ bên trái "${String(args.tab || '')}"`,
+    'workspace.set_right_tab': `Chuyển panel phải sang "${String(args.tab || '')}"`,
+    'workspace.set_modal': args.open === false ? 'Đóng modal Capabilities/API' : `Mở modal ${String(args.tab || 'registry')}`,
+    'workspace.switch_viewport': `Đổi chế độ viewport "${String(args.mode || '')}"`,
+    'workspace.set_preview_surface': `Đổi khung preview "${String(args.surface || '')}"`,
+    'workspace.toggle_grid': 'Bật/tắt lưới khung hình',
+    'workspace.toggle_controls': args.collapsed ? 'Thu gọn thanh điều khiển' : 'Mở rộng thanh điều khiển',
+    'workspace.configure_api': `Cấu hình adapter API (${String(args.mode || 'local')})`,
+    'camera.connect': args.connected === false ? 'Ngắt kết nối 3D rig' : 'Kết nối 3D rig',
+    'camera.hardware_sync': 'Đồng bộ SDK phần cứng camera thực tế',
+    'camera.record.start': 'Bắt đầu quay video',
+    'camera.record.stop': 'Dừng quay video',
+    'camera.snapshot': 'Chụp ảnh tĩnh',
+    'camera.set_zoom': `Chỉnh zoom camera ${args.zoom ?? ''}x`.trim(),
+    'camera.set_iso': `Đặt ISO ${args.iso ?? ''}`.trim(),
+    'camera.set_ev': `Đặt EV ${args.ev ?? ''}`.trim(),
+    'camera.set_wb': `Chỉnh cân bằng trắng ${args.kelvin ? `${args.kelvin}K` : String(args.wbMode || '')}`.trim(),
+    'camera.gimbal.mode': `Đổi chế độ gimbal ${String(args.mode || '')}`.trim(),
+    'camera.gimbal.joystick': 'Điều chỉnh góc quay gimbal',
+    'camera.gimbal.recenter': 'Đưa gimbal về chính giữa',
+    'editor.color.grade': 'Áp dụng chỉnh màu timeline',
+    'editor.clip.split': 'Cắt đôi clip tại playhead',
+    'editor.clip.speed': `Đổi tốc độ clip ${args.speed ?? ''}x`.trim(),
+    'editor.audio.adjust': `Chỉnh âm lượng ${args.volume ?? ''}%`.trim(),
+    'editor.text.add': `Thêm chữ "${String(args.content || '').slice(0, 32)}"`,
+    'editor.export': `Xuất tệp ${String(args.resolution || '')} ${String(args.format || '')}`.trim(),
+    'healthcare.vitals.check': 'Gọi adapter sinh hiệu FHIR/EHR',
+    'healthcare.triage.score': 'Gọi module phân loại cấp cứu ESI',
+    'healthcare.dicom.inspect': 'Gọi parser DICOM thực tế',
+    'finance.ledger.audit': 'Gọi API sổ cái ERP/SQL',
+    'finance.risk.evaluate': 'Gọi engine rủi ro thị trường',
+    'finance.portfolio.summary': 'Gọi dịch vụ danh mục đầu tư',
+    'education.rubric.grade': 'Gọi LMS rubric chấm điểm',
+    'education.quiz.generate': 'Gọi kho câu hỏi đánh giá',
+    'education.lesson.outline': 'Gọi API giáo án LMS',
+  };
+  return map[name] || `${name}${Object.keys(args).length ? ` ${JSON.stringify(args)}` : ''}`;
 }
 
 function parseSlashArgs(tokens: string[]): Record<string, unknown> {
@@ -298,26 +432,32 @@ class LocalDeterministicAdapter implements LLMAdapter {
       }
 
       if (request.iteration === 1 && hadInitialPlan && executedActionCalls.length > 0) {
-        // Real Plan reconciliation: reflect actual ToolResult outcomes (no false positives on "failed_tool_calls: 0")!
+        const initialPlanCall = dispatchedCalls.find((c) => c.name === 'plan.update');
+        const initialTasks = Array.isArray(initialPlanCall?.arguments?.tasks)
+          ? (initialPlanCall!.arguments.tasks as Array<{ id?: string; description?: string }>)
+          : [];
+
+        // Normalize every heterogeneous tool result before updating TASK.md
         const updatedTasks = executedActionCalls.map((c, i) => {
-          const tr = resultByCallId.get(c.call_id);
-          const content = tr?.content || '';
-          const failed = !tr || isToolOutputError(content);
-          const status: TaskStatus = failed ? 'failed' : 'completed';
+          const normLog = normalizeToolMessage(c, resultByCallId.get(c.call_id));
+          const status: TaskStatus = normLog.ok ? 'completed' : 'failed';
+          const fallbackDesc = describeToolLabel(c.name, c.arguments);
           return {
-            id: `t${i + 1}`,
-            description: `${c.name}${Object.keys(c.arguments).length ? ` ${JSON.stringify(c.arguments)}` : ''}`,
+            id: initialTasks[i]?.id || `t${i + 1}`,
+            description: initialTasks[i]?.description || fallbackDesc,
             status,
-            result: content.slice(0, 80),
+            result: normLog.summary_line,
           };
         });
 
+        const okCount = updatedTasks.filter((t) => t.status === 'completed').length;
+        const failCount = updatedTasks.filter((t) => t.status === 'failed').length;
         const reconcileCall: ToolCall = {
           call_id: generateId('call'),
           name: 'plan.update',
           arguments: { action: 'replace', tasks: updatedTasks },
         };
-        const statusText = `[PLAN] reconcile ${updatedTasks.filter((t) => t.status === 'completed').length} ok · ${updatedTasks.filter((t) => t.status === 'failed').length} fail`;
+        const statusText = `Đã chuẩn hóa log & cập nhật TASK.md: ${okCount}/${updatedTasks.length} hoàn thành${failCount > 0 ? ` · ${failCount} lỗi` : ''}`;
         await streamText(statusText, request.signal, request.onEvent);
 
         const response: ModelResponse = {
@@ -330,18 +470,30 @@ class LocalDeterministicAdapter implements LLMAdapter {
         return response;
       }
 
-      // Final summary: concise, factual execution output (zero conversational fluff)
-      const allTurnToolMsgs = turnMessages.filter((m) => m.role === 'tool');
-      const actionMsgs = allTurnToolMsgs.filter((m) => !m.content.startsWith('Plan updated'));
-      const errors = actionMsgs.filter((t) => isToolOutputError(t.content));
-      const summaryLines = [
-        `[DONE] tools=${actionMsgs.length} · errors=${errors.length}`,
-      ];
-      for (const m of actionMsgs) {
-        const firstLine = (m.content || '').split('\n')[0]?.trim() || '';
-        if (firstLine.startsWith('[ARCH]') || firstLine.startsWith('RESULT:') || firstLine.startsWith('[DIAG]')) {
-          summaryLines.push(firstLine);
+      // Final summary: structured pipeline report synthesized by LLM from normalized tool logs
+      const allTurnCalls = new Map<string, ToolCall>();
+      for (const m of turnMessages) {
+        if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+          for (const c of m.tool_calls) allTurnCalls.set(c.call_id, c);
         }
+      }
+      const actionLogs = turnMessages
+        .filter((m) => m.role === 'tool' && !m.content.startsWith('Plan updated'))
+        .map((m) => normalizeToolMessage(m.tool_call_id ? allTurnCalls.get(m.tool_call_id) : undefined, m));
+
+      const okLogs = actionLogs.filter((l) => l.ok);
+      const errLogs = actionLogs.filter((l) => !l.ok);
+      const unimportedCount = errLogs.filter((l) => l.error_code === 'MODULE_NOT_IMPORTED').length;
+      const goalPreview = input.split('\n')[0]?.replace(/^#+\s*/, '').trim().slice(0, 90) || 'yêu cầu';
+
+      const summaryLines = [
+        `Kết quả pipeline cho "${goalPreview}": ${okLogs.length}/${actionLogs.length} bước OK${errLogs.length > 0 ? ` · ${errLogs.length} lỗi${unimportedCount > 0 ? ` (${unimportedCount} module chưa import)` : ''}` : ''}.`,
+      ];
+      for (const l of okLogs.slice(0, 3)) {
+        summaryLines.push(`OK · ${l.tool_name}: ${l.summary_line}`);
+      }
+      for (const l of errLogs.slice(0, 4)) {
+        summaryLines.push(`ERR · ${l.tool_name}: ${l.summary_line}`);
       }
       const summary = summaryLines.join('\n');
 
@@ -360,12 +512,13 @@ class LocalDeterministicAdapter implements LLMAdapter {
       return response;
     }
 
-    // Iteration 0: parse intent -> tool_calls[]
-    const toolCalls = this.planToolCalls(input, request.tools, request.domain);
+    // Iteration 0: parse intent (preserving user TASK.md labels where present) -> tool_calls[]
+    const planned = this.planToolCallsWithLabels(input, request.tools, request.domain);
+    const toolCalls = planned.map((p) => p.call);
 
     if (toolCalls.length === 0) {
       const capsHint = request.relevantCapabilities.map((c) => c.name).join(', ') || 'none';
-      const reply = `[NO_ROUTE] input="${input}"\nmatched_caps=[${capsHint}]\nsyntax: "liệt kê module tìm lỗi" | /tool.id key=val | !status | !modules | !diag`;
+      const reply = `Chưa tìm thấy tool phù hợp cho "${input.slice(0, 80)}".\nGợi ý capability: [${capsHint}]\nCú pháp: mô tả tự nhiên / danh sách - [ ] TASK.md | /tool.id key=val | !modules | !diag`;
       await streamText(reply, request.signal, request.onEvent);
       const response: ModelResponse = {
         text: reply,
@@ -377,17 +530,18 @@ class LocalDeterministicAdapter implements LLMAdapter {
       return response;
     }
 
-    // Multi-step (>= 2 actions): emit initial Plan snapshot with REAL pending/in_progress states
+    // Emit initial live Plan snapshot for multi-step OR explicit TASK.md checklist inputs
+    const isTaskChecklist = /^- \[[ xX!]\]/m.test(input);
     const finalCalls: ToolCall[] = [];
-    if (toolCalls.length >= 2) {
+    if (toolCalls.length >= 2 || isTaskChecklist) {
       finalCalls.push({
         call_id: generateId('call'),
         name: 'plan.update',
         arguments: {
           action: 'replace',
-          tasks: toolCalls.map((c, idx) => ({
+          tasks: planned.map((p, idx) => ({
             id: `t${idx + 1}`,
-            description: `${c.name}${Object.keys(c.arguments).length ? ` ${JSON.stringify(c.arguments)}` : ''}`,
+            description: p.label,
             status: idx === 0 ? 'in_progress' : 'pending',
           })),
         },
@@ -395,8 +549,13 @@ class LocalDeterministicAdapter implements LLMAdapter {
     }
     finalCalls.push(...toolCalls);
 
-    const intro = `[DISPATCH] ${toolCalls.map((c) => c.name).join(' → ')}`;
-    await streamText(intro, request.signal, request.onEvent);
+    const intro =
+      toolCalls.length >= 2 || isTaskChecklist
+        ? `Đang thực thi ${toolCalls.length} bước theo yêu cầu...`
+        : '';
+    if (intro) {
+      await streamText(intro, request.signal, request.onEvent);
+    }
 
     const response: ModelResponse = {
       text: intro,
@@ -412,6 +571,49 @@ class LocalDeterministicAdapter implements LLMAdapter {
     return response;
   }
 
+  private planToolCallsWithLabels(
+    input: string,
+    tools: ToolDefinition[],
+    domain?: string
+  ): Array<{ call: ToolCall; label: string }> {
+    const validNames = new Set(tools.map((t) => t.name));
+    const trimmed = input.trim();
+    const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
+
+    // Multi-line TASK.md checklist support: preserve user wording for each matched item
+    if (lines.length > 1 || /^(- \[.\]|RUN:)/i.test(trimmed)) {
+      const items: Array<{ call: ToolCall; label: string }> = [];
+      for (const line of lines) {
+        if (/^#+\s/.test(line) || line === '---') continue;
+        const rawLabel = line
+          .replace(/^-\s*\[[ xX!]\]\s*/, '')
+          .replace(/^RUN:\s*/i, '')
+          .replace(/^\d+[.)]\s*/, '')
+          .trim();
+        if (!rawLabel) continue;
+        if (rawLabel.startsWith('/') || rawLabel.startsWith('!')) {
+          const parsed = this.parseSingleCommand(rawLabel, validNames);
+          for (const call of parsed) {
+            items.push({ call, label: rawLabel });
+          }
+        } else if (lines.length > 1 && (/^-\s*\[[ xX!]\]/.test(line) || /^\d+[.)]\s*/.test(line))) {
+          // Route natural-language checklist item recursively (single-line mode)
+          const parsed = this.planToolCalls(rawLabel, tools, domain);
+          for (const call of parsed) {
+            items.push({ call, label: rawLabel });
+          }
+        }
+      }
+      if (items.length > 0) return items;
+    }
+
+    const calls = this.planToolCalls(input, tools, domain);
+    return calls.map((call) => ({
+      call,
+      label: describeToolLabel(call.name, call.arguments),
+    }));
+  }
+
   private planToolCalls(input: string, tools: ToolDefinition[], domain?: string): ToolCall[] {
     const validNames = new Set(tools.map((t) => t.name));
     const trimmed = input.trim();
@@ -422,21 +624,6 @@ class LocalDeterministicAdapter implements LLMAdapter {
         calls.push({ call_id: generateId('call'), name, arguments: args });
       }
     };
-
-    // 0. Multi-line TASK.md scenario input support ("- [ ] /cmd ..." or "RUN: ...")
-    const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (lines.length > 1 || /^(- \[.\]|RUN:)/i.test(trimmed)) {
-      for (const line of lines) {
-        const cleaned = line
-          .replace(/^-\s*\[[ xX!]\]\s*/, '')
-          .replace(/^RUN:\s*/i, '')
-          .trim();
-        if (cleaned.startsWith('/') || cleaned.startsWith('!')) {
-          calls.push(...this.parseSingleCommand(cleaned, validNames));
-        }
-      }
-      if (calls.length > 0) return calls;
-    }
 
     // 1. Direct shell diagnostic (!) or structured slash command (/)
     if (trimmed.startsWith('!') || trimmed.startsWith('/')) {
@@ -495,6 +682,9 @@ class LocalDeterministicAdapter implements LLMAdapter {
     }
 
     // Camera connection & capture
+    if (norm.includes('dong bo phan cung') || norm.includes('usb') || norm.includes('hardware sync')) {
+      push('camera.hardware_sync', { transport: norm.includes('ble') ? 'ble' : 'usb' });
+    }
     if (norm.includes('ngat ket noi') || norm.includes('disconnect')) {
       push('camera.connect', { connected: false });
     } else if (norm.includes('ket noi') || norm.includes('connect cam')) {
@@ -632,6 +822,25 @@ class LocalDeterministicAdapter implements LLMAdapter {
     const tabMatch = norm.match(/(?:mo tab|chuyen tab|open tab|switch tab|tab)\s+(media|edit|effects|audio|text|color)\b/);
     if (tabMatch) {
       push('workspace.switch_tab', { tab: tabMatch[1] });
+    }
+    const rightTabMatch = norm.match(/(?:mo tab|chuyen tab|open tab|switch tab|tab|mo|xem)\s+(workspace|drive|sheets|tasks|inspector|trace|api trace|chat|chatcli)\b/);
+    if (rightTabMatch) {
+      const token = rightTabMatch[1];
+      const mapped =
+        token === 'drive' || token === 'sheets' || token === 'tasks'
+          ? 'workspace'
+          : token === 'api trace'
+            ? 'trace'
+            : token === 'chatcli'
+              ? 'chat'
+              : token;
+      push('workspace.set_right_tab', { tab: mapped });
+    }
+    if (norm.includes('dong modal') || norm.includes('close modal')) {
+      push('workspace.set_modal', { open: false });
+    } else if (norm.includes('mo modal') || norm.includes('blueprint')) {
+      const modalTab = norm.includes('blueprint') ? 'blueprint' : norm.includes('adapter') ? 'adapter' : 'registry';
+      push('workspace.set_modal', { open: true, tab: modalTab });
     }
     if (norm.includes('an dieu khien') || norm.includes('hide controls')) {
       push('workspace.toggle_controls', { collapsed: true });

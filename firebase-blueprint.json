@@ -1,0 +1,156 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile and preferences for an authenticated ChatCLI-Studio user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user owning this profile.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address (private PII).",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 120
+        },
+        "preferredDomain": {
+          "type": "string",
+          "enum": ["media", "healthcare", "finance", "education"],
+          "description": "Default studio domain template."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "preferredDomain", "createdAt", "updatedAt"]
+    },
+    "StudioSnapshot": {
+      "title": "StudioSnapshot",
+      "description": "Cloud-synced ChatCLI-Studio workspace snapshot metadata (strictly secret-free).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Snapshot title.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "domain": {
+          "type": "string",
+          "enum": ["media", "healthcare", "finance", "education"],
+          "description": "Active studio domain when snapshot was saved."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional summary note.",
+          "maxLength": 500
+        },
+        "cameraSummary": {
+          "type": "string",
+          "description": "Compact camera/rig summary string.",
+          "maxLength": 240
+        },
+        "clipCount": {
+          "type": "number",
+          "description": "Number of timeline clips in the snapshot."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"],
+          "description": "Lifecycle status of the snapshot."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["ownerId", "title", "domain", "note", "cameraSummary", "clipCount", "status", "createdAt", "updatedAt"]
+    },
+    "WorkspaceBookmark": {
+      "title": "WorkspaceBookmark",
+      "description": "Reference to a Google Workspace item (Drive file, Sheet, Task, or Chat space) pinned by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["drive", "sheet", "task", "chat"],
+          "description": "Google Workspace resource type."
+        },
+        "externalId": {
+          "type": "string",
+          "description": "Google Workspace identifier (fileId, spreadsheetId, taskId, or space resource name).",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable title of the pinned item.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Optional MIME type or secondary metadata.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["ownerId", "kind", "externalId", "title", "mimeType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and preferences document isolated to its owner."
+    },
+    "/users/{userId}/snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/StudioSnapshot" },
+      "description": "Secret-free ChatCLI-Studio workspace snapshots owned by the user."
+    },
+    "/users/{userId}/workspaceItems/{itemId}": {
+      "schema": { "$ref": "#/entities/WorkspaceBookmark" },
+      "description": "Google Workspace bookmarks pinned by the user."
+    }
+  }
+}

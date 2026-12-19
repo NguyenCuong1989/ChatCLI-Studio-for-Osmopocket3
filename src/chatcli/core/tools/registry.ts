@@ -8,6 +8,8 @@
  *  - write | exec | shared_state: dispatched sequentially in original call order
  */
 import type {
+  ErrorCode,
+  PipelineStage,
   Plan,
   ToolCall,
   ToolDefinition,
@@ -39,7 +41,14 @@ export interface StudioToolBridge {
   executeStudioCapability: (
     capabilityId: string,
     input: Record<string, unknown>
-  ) => { ok: boolean; result?: unknown; error?: string };
+  ) => {
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    code?: ErrorCode;
+    stage?: PipelineStage;
+    module_slot?: string;
+  };
   listStudioCapabilities: () => Array<{
     id: string;
     name: string;
@@ -50,6 +59,101 @@ export interface StudioToolBridge {
   }>;
   getStudioSnapshot: () => Record<string, unknown>;
 }
+
+interface ModuleSlotSpec {
+  slot: string;
+  tool: string;
+  description: string;
+  input_schema: Record<string, string>;
+  expected_contract: string;
+}
+
+const UNIMPORTED_MODULE_SLOTS: ModuleSlotSpec[] = [
+  {
+    slot: 'hardware/dji-osmo-sdk',
+    tool: 'camera.hardware_sync',
+    description: 'Physical USB/BLE camera telemetry & shutter SDK (awaiting import).',
+    input_schema: { transport: 'usb | ble' },
+    expected_contract: 'connect() / capture() / readTelemetry() -> real device stream',
+  },
+  {
+    slot: 'encoders/ffmpeg-webcodecs',
+    tool: 'editor.export',
+    description: 'Real video/DICOM encoding pipeline (FFmpeg WASM / WebCodecs / server encoder).',
+    input_schema: { resolution: 'string', fps: 'number', format: 'string', bitrate: 'string' },
+    expected_contract: 'encode(timeline, profile) -> downloadable binary artifact',
+  },
+  {
+    slot: 'runtime/os-shell',
+    tool: 'shell.exec',
+    description: 'Native OS shell bridge for non-builtin host commands (awaiting local daemon/MCP).',
+    input_schema: { command: 'string' },
+    expected_contract: 'exec(cmd, signal) -> real stdout/stderr stream + exit code',
+  },
+  {
+    slot: 'domains/healthcare/fhir-ehr',
+    tool: 'healthcare.vitals.check',
+    description: 'FHIR/EHR patient vitals adapter (awaiting real clinical API import).',
+    input_schema: { hr: 'number', spo2: 'number', temp: 'number' },
+    expected_contract: 'fetchVitals(patientId) -> Observation[]',
+  },
+  {
+    slot: 'domains/healthcare/triage-protocol',
+    tool: 'healthcare.triage.score',
+    description: 'Clinical triage scoring module (awaiting validated institutional import).',
+    input_schema: { hr: 'number', spo2: 'number', pain: 'number' },
+    expected_contract: 'evaluateESI(vitals, symptoms) -> validated protocol score',
+  },
+  {
+    slot: 'domains/healthcare/dicom-viewer',
+    tool: 'healthcare.dicom.inspect',
+    description: 'DICOM binary parser & PHI scrubber (awaiting cornerstone/dcmjs import).',
+    input_schema: { fileRef: 'string' },
+    expected_contract: 'parseDicom(buffer) -> metadata + anonymization report',
+  },
+  {
+    slot: 'domains/finance/ledger-api',
+    tool: 'finance.ledger.audit',
+    description: 'Real double-entry accounting ledger connector (awaiting ERP/SQL import).',
+    input_schema: { ledgerId: 'string' },
+    expected_contract: 'auditTrialBalance(ledgerId, period) -> JournalAudit',
+  },
+  {
+    slot: 'domains/finance/risk-engine',
+    tool: 'finance.risk.evaluate',
+    description: 'Live market risk & drawdown engine (awaiting brokerage/risk feed import).',
+    input_schema: { portfolioId: 'string' },
+    expected_contract: 'computeRiskMetrics(positions, marketFeed) -> VaR & concentration',
+  },
+  {
+    slot: 'domains/finance/portfolio-service',
+    tool: 'finance.portfolio.summary',
+    description: 'Live portfolio valuation adapter (awaiting custodian API import).',
+    input_schema: { accountId: 'string' },
+    expected_contract: 'getHoldings(accountId) -> live weights & drift',
+  },
+  {
+    slot: 'domains/education/lms-rubric',
+    tool: 'education.rubric.grade',
+    description: 'LMS assignment rubric connector (awaiting Classroom/Canvas API import).',
+    input_schema: { assignmentId: 'string', submissionId: 'string' },
+    expected_contract: 'gradeSubmission(rubric, artifact) -> itemized rubric score',
+  },
+  {
+    slot: 'domains/education/assessment-gen',
+    tool: 'education.quiz.generate',
+    description: 'Assessment bank / AI quiz generator (awaiting real LLM/bank module import).',
+    input_schema: { topic: 'string', count: 'number?', level: 'string?' },
+    expected_contract: 'generateItems(spec) -> verified question bank items',
+  },
+  {
+    slot: 'domains/education/curriculum-api',
+    tool: 'education.lesson.outline',
+    description: 'Curriculum store & lesson builder (awaiting real LMS/Docs import).',
+    input_schema: { topic: 'string', minutes: 'number?' },
+    expected_contract: 'buildOutline(syllabus, duration) -> structured lesson plan',
+  },
+];
 
 export interface RuntimeHealthSnapshot {
   session_id: string;
@@ -196,16 +300,17 @@ export class ChatCLIToolRegistry {
         const path = String(args.path || '').trim();
         const content = this.virtualFs.get(path);
         if (content === undefined) {
-          ctx.onOutput('stderr', `fs.read: not found: ${path}\n`);
+          ctx.onOutput('stderr', `[stage=tool] [code=NOT_FOUND] fs.read: not found: ${path}\n`);
           return {
             call_id: '',
             content: `File not found: ${path}`,
             is_error: true,
             code: 'NOT_FOUND',
+            stage: 'tool',
           };
         }
         ctx.onOutput('stdout', `$ cat ${path}\n${content}\n`);
-        return { call_id: '', content, is_error: false, data: { path, content } };
+        return { call_id: '', content, is_error: false, stage: 'tool', data: { path, content } };
       }
     );
 
@@ -221,11 +326,13 @@ export class ChatCLIToolRegistry {
       async (args, ctx) => {
         const path = String(args.path || '').trim();
         if (!path || path.includes('..')) {
+          ctx.onOutput('stderr', `[stage=tool] [code=INVALID_SCHEMA] fs.write: invalid path: ${path}\n`);
           return {
             call_id: '',
-            content: 'Invalid path',
+            content: `Invalid path: ${path}`,
             is_error: true,
             code: 'INVALID_SCHEMA',
+            stage: 'tool',
           };
         }
         const content = String(args.content ?? '');
@@ -235,6 +342,7 @@ export class ChatCLIToolRegistry {
           call_id: '',
           content: `Wrote ${path} (${content.length} bytes)`,
           is_error: false,
+          stage: 'tool',
           data: { path, bytes: content.length },
         };
       }
@@ -326,15 +434,23 @@ export class ChatCLIToolRegistry {
           this.virtualFs.set(path, body);
           output = `wrote ${path} (${body.length} bytes)`;
         } else if (cmd === 'help') {
-          output = 'Commands: status, ls, cat <path>, write <path> <text>, caps, modules, diag, spec, env, help';
+          output = 'In-app commands: status, ls, cat <path>, write <path> <text>, caps, modules, diag, spec, env, help (OS commands require runtime/os-shell import)';
         } else {
-          output = `studio-shell: unknown command (${cmd}). Try !help`;
-          ctx.onOutput('stderr', `${output}\n`);
-          return { call_id: '', content: output, is_error: true, code: 'UNKNOWN_TOOL' };
+          const msg = `[ERR] MODULE_NOT_IMPORTED stage=external_module module_slot=runtime/os-shell\nCommand "${cmd}" requires a real OS shell / MCP bridge (not imported in browser runtime). Built-in commands: !help`;
+          ctx.onOutput('stderr', `${msg}\n`);
+          return {
+            call_id: '',
+            content: msg,
+            is_error: true,
+            code: 'MODULE_NOT_IMPORTED',
+            stage: 'external_module',
+            module_slot: 'runtime/os-shell',
+            data: { command: cmd, missing_slot: 'runtime/os-shell' },
+          };
         }
 
         ctx.onOutput('stdout', `${output}\n`);
-        return { call_id: '', content: output, is_error: false, data: { command: cmd } };
+        return { call_id: '', content: output, is_error: false, stage: 'tool', data: { command: cmd } };
       }
     );
 
@@ -374,8 +490,12 @@ export class ChatCLIToolRegistry {
         }
         const logLines = [
           `$ modules.list`,
-          `[ARCH] 16 source modules · ${defs.length} registered tools (4 deployment units)`,
-          ...coreModules.map((m) => `  [${m.unit.padEnd(8)}] ${m.module.padEnd(28)} ${m.role}`),
+          `[ARCH] ${coreModules.length} active runtime modules · ${defs.length} registered tools · ${UNIMPORTED_MODULE_SLOTS.length} unimported module slots`,
+          ...coreModules.map((m) => `  [READY   ] [${m.unit.padEnd(8)}] ${m.module.padEnd(28)} ${m.role}`),
+          `[SLOTS] External module slots awaiting real import:`,
+          ...UNIMPORTED_MODULE_SLOTS.map(
+            (s) => `  [MISSING ] ${s.slot.padEnd(36)} tool=${s.tool}`
+          ),
           `[CAPS] Studio groups: ${Array.from(groups.entries()).map(([g, n]) => `${g}(${n})`).join(', ')}`,
           `[FS]   ${this.virtualFs.size} virtual file(s)`,
         ];
@@ -384,7 +504,14 @@ export class ChatCLIToolRegistry {
           call_id: '',
           content: logLines.slice(1).join('\n'),
           is_error: false,
-          data: { module_count: coreModules.length, tool_count: defs.length, modules: coreModules },
+          stage: 'tool',
+          data: {
+            module_count: coreModules.length,
+            tool_count: defs.length,
+            missing_slot_count: UNIMPORTED_MODULE_SLOTS.length,
+            modules: coreModules,
+            missing_slots: UNIMPORTED_MODULE_SLOTS.map((s) => ({ slot: s.slot, tool: s.tool })),
+          },
         };
       }
     );
@@ -393,7 +520,7 @@ export class ChatCLIToolRegistry {
     this.register(
       {
         name: 'diagnostics.scan',
-        description: 'Audits live runtime state, event log monotonicity, tool failures, crash records, secret vault, and device health.',
+        description: 'Audits live runtime state, event log monotonicity, tool failures, crash records, secret vault, and unimported module slots.',
         input_schema: {},
         effect: 'read_only',
         risk_level: 'low',
@@ -405,31 +532,36 @@ export class ChatCLIToolRegistry {
         const defs = this.listDefinitions();
         const nonIdem = defs.filter((d) => !d.idempotent).length;
 
-        const findings: Array<{ level: 'OK' | 'WARN' | 'ERR'; check: string; detail: string }> = [];
+        const findings: Array<{ level: 'OK' | 'WARN' | 'ERR'; check: string; detail: string; stage?: PipelineStage }> = [];
         if (h) {
           findings.push({
             level: h.seq_monotonic ? 'OK' : 'ERR',
             check: 'event_seq_monotonic',
+            stage: 'orchestrator',
             detail: `${h.event_count} durable event(s)`,
           });
           findings.push({
             level: h.unknown_after_crash_calls === 0 ? 'OK' : 'ERR',
             check: 'unknown_after_crash',
+            stage: 'orchestrator',
             detail: `${h.unknown_after_crash_calls} tool call(s)`,
           });
           findings.push({
             level: h.failed_tool_calls === 0 ? 'OK' : 'WARN',
             check: 'failed_tool_calls',
+            stage: 'tool',
             detail: `${h.failed_tool_calls} failed call(s) in session`,
           });
           findings.push({
             level: !h.secret_leak_detected ? 'OK' : 'ERR',
             check: 'secret_vault_isolation',
+            stage: 'orchestrator',
             detail: h.has_api_key ? 'apiKey write-only (masked)' : 'no external key stored',
           });
           findings.push({
             level: h.provider === 'local' || h.has_api_key ? 'OK' : 'WARN',
             check: 'llm_adapter_config',
+            stage: 'llm',
             detail:
               h.provider === 'local'
                 ? 'local router active'
@@ -440,18 +572,21 @@ export class ChatCLIToolRegistry {
         }
         findings.push({
           level: snap.cameraConnected ? 'OK' : 'WARN',
-          check: 'device_connection',
-          detail: snap.cameraConnected ? 'connected' : 'disconnected',
+          check: 'studio_3d_rig_state',
+          stage: 'ui_bridge',
+          detail: snap.cameraConnected ? '3D rig active (physical SDK not imported)' : 'disconnected',
+        });
+        findings.push({
+          level: 'WARN',
+          check: 'unimported_module_slots',
+          stage: 'external_module',
+          detail: `${UNIMPORTED_MODULE_SLOTS.length} external module(s) awaiting real import (MODULE_NOT_IMPORTED)`,
         });
         findings.push({
           level: 'OK',
           check: 'tool_registry',
+          stage: 'tool',
           detail: `${defs.length} tools (${defs.filter((d) => d.effect === 'read_only').length} read_only, ${nonIdem} non-idempotent)`,
-        });
-        findings.push({
-          level: 'OK',
-          check: 'virtual_fs',
-          detail: `${this.virtualFs.size} seeded file(s) readable`,
         });
 
         const errCount = findings.filter((f) => f.level === 'ERR').length;
@@ -459,18 +594,24 @@ export class ChatCLIToolRegistry {
 
         ctx.onOutput('stdout', `$ diagnostics.scan\n`);
         for (const f of findings) {
-          const line = `  [${f.level.padEnd(4)}] ${f.check.padEnd(24)} ${f.detail}\n`;
+          const line = `  [${f.level.padEnd(4)}] ${f.check.padEnd(24)} [stage=${f.stage || 'tool'}] ${f.detail}\n`;
           ctx.onOutput(f.level === 'ERR' ? 'stderr' : 'stdout', line);
         }
         const summary = `RESULT: ${errCount} ERR · ${warnCount} WARN · ${findings.length - errCount - warnCount} OK`;
         ctx.onOutput(errCount > 0 ? 'stderr' : 'stdout', `${summary}\n`);
 
-        const textOut = [summary, ...findings.map((f) => `[${f.level}] ${f.check}: ${f.detail}`)].join('\n');
+        const textOut = [summary, ...findings.map((f) => `[${f.level}] ${f.check} (stage=${f.stage}): ${f.detail}`)].join('\n');
         return {
           call_id: '',
           content: textOut,
           is_error: errCount > 0,
-          data: { err_count: errCount, warn_count: warnCount, findings },
+          stage: 'tool',
+          data: {
+            err_count: errCount,
+            warn_count: warnCount,
+            missing_module_slots: UNIMPORTED_MODULE_SLOTS.map((s) => s.slot),
+            findings,
+          },
         };
       }
     );
@@ -518,20 +659,26 @@ export class ChatCLIToolRegistry {
           }
           const outcome = this.bridge.executeStudioCapability(cap.id, args);
           if (!outcome.ok) {
-            ctx.onOutput('stderr', `✗ ${cap.id}: ${outcome.error}\n`);
+            const stage = outcome.stage ?? 'ui_bridge';
+            const code = outcome.code ?? 'TOOL_EXCEPTION';
+            const slotSuffix = outcome.module_slot ? ` module_slot=${outcome.module_slot}` : '';
+            ctx.onOutput('stderr', `✗ [stage=${stage}] [code=${code}]${slotSuffix} ${cap.id}: ${outcome.error}\n`);
             return {
               call_id: '',
               content: outcome.error || 'Studio execution failed',
               is_error: true,
-              code: 'TOOL_EXCEPTION',
+              code,
+              stage,
+              module_slot: outcome.module_slot,
             };
           }
           const text = JSON.stringify(outcome.result ?? { ok: true });
-          ctx.onOutput('stdout', `✓ ${cap.id} -> ${text}\n`);
+          ctx.onOutput('stdout', `✓ [stage=ui_bridge] ${cap.id} -> ${text}\n`);
           return {
             call_id: '',
             content: text,
             is_error: false,
+            stage: 'ui_bridge',
             data: outcome.result,
           };
         }
@@ -543,231 +690,49 @@ export class ChatCLIToolRegistry {
   }
 
   private registerDomainTools(): void {
-    // --- Healthcare ---
-    this.register(
-      {
-        name: 'healthcare.vitals.check',
-        description: '[healthcare] Evaluate adult HR, SpO2, and temperature against reference thresholds.',
-        input_schema: { hr: 'number', spo2: 'number', temp: 'number' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const hr = Number(args.hr ?? 78);
-        const spo2 = Number(args.spo2 ?? 98);
-        const temp = Number(args.temp ?? 36.8);
-        const flags: string[] = [];
-        if (hr < 50 || hr > 110) flags.push(`[WARN] HR=${hr} bpm out of adult range (50..110)`);
-        if (spo2 < 95) flags.push(`[ERR] SpO2=${spo2}% below safe threshold (95%)`);
-        if (temp >= 38.0 || temp < 35.5) flags.push(`[WARN] Temp=${temp}C abnormal (35.5..37.9C)`);
-        const lines = [
-          `[VITALS] hr=${hr} spo2=${spo2}% temp=${temp}C`,
-          ...(flags.length ? flags : ['[OK] All vitals within standard adult reference range']),
-          'NOTICE: Local threshold checker only (non-diagnostic).',
-        ];
-        const hasErr = flags.some((f) => f.startsWith('[ERR]'));
-        ctx.onOutput(hasErr ? 'stderr' : 'stdout', `${lines.join('\n')}\n`);
-        return {
-          call_id: '',
-          content: lines.join('\n'),
-          is_error: false,
-          data: { hr, spo2, temp, flags },
-        };
-      }
-    );
-
-    this.register(
-      {
-        name: 'healthcare.triage.score',
-        description: '[healthcare] Compute deterministic ESI 1-5 urgency level checklist (non-diagnostic).',
-        input_schema: { hr: 'number', spo2: 'number', pain: 'number' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const hr = Number(args.hr ?? 78);
-        const spo2 = Number(args.spo2 ?? 98);
-        const pain = Number(args.pain ?? 0);
-        let esi = 5;
-        let label = 'Non-urgent';
-        if (spo2 < 90 || hr > 140) { esi = 1; label = 'Resuscitation'; }
-        else if (spo2 < 94 || hr > 120 || pain >= 8) { esi = 2; label = 'Emergent'; }
-        else if (spo2 < 96 || hr > 100 || pain >= 5) { esi = 3; label = 'Urgent'; }
-        else if (pain >= 2) { esi = 4; label = 'Less urgent'; }
-        const text = `[TRIAGE] ESI-${esi} (${label}) · hr=${hr} spo2=${spo2}% pain=${pain}/10\nNOTICE: Checklist only — clinician confirms.`;
-        ctx.onOutput(esi <= 2 ? 'stderr' : 'stdout', `${text}\n`);
-        return { call_id: '', content: text, is_error: false, data: { esi, label, hr, spo2, pain } };
-      }
-    );
-
-    this.register(
-      {
-        name: 'healthcare.dicom.inspect',
-        description: '[healthcare] Inspect DICOM study header fields and verify PHI anonymization.',
-        input_schema: { modality: 'string', slices: 'number', anonymized: 'boolean' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const modality = String(args.modality || 'CT').toUpperCase();
-        const slices = Math.max(1, Number(args.slices ?? 64));
-        const anonymized = args.anonymized !== false;
-        const lines = [
-          `[DICOM] modality=${modality} slices=${slices} anonymized=${anonymized}`,
-          anonymized ? '[OK] PHI tags masked' : '[ERR] PHI anonymization required before export',
-        ];
-        ctx.onOutput(anonymized ? 'stdout' : 'stderr', `${lines.join('\n')}\n`);
-        return { call_id: '', content: lines.join('\n'), is_error: !anonymized, data: { modality, slices, anonymized } };
-      }
-    );
-
-    // --- Finance ---
-    this.register(
-      {
-        name: 'finance.ledger.audit',
-        description: '[finance] Audit double-entry ledger balance (sum debit === sum credit).',
-        input_schema: { debit: 'number', credit: 'number', entries: 'number?' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const debit = Number(args.debit ?? 0);
-        const credit = Number(args.credit ?? 0);
-        const entries = Math.max(0, Number(args.entries ?? 0));
-        const diff = Number((debit - credit).toFixed(2));
-        const balanced = Math.abs(diff) < 0.01;
-        const lines = [
-          `[LEDGER] entries=${entries} debit=${debit} credit=${credit} diff=${diff}`,
-          balanced ? '[OK] Trial balance verified' : `[ERR] Unbalanced batch delta=${diff}`,
-        ];
-        ctx.onOutput(balanced ? 'stdout' : 'stderr', `${lines.join('\n')}\n`);
-        return { call_id: '', content: lines.join('\n'), is_error: !balanced, data: { debit, credit, diff, balanced } };
-      }
-    );
-
-    this.register(
-      {
-        name: 'finance.risk.evaluate',
-        description: '[finance] Evaluate position concentration and drawdown vs policy limit.',
-        input_schema: { exposure: 'number', drawdown: 'number', limit: 'number?' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const exposure = Number(args.exposure ?? 20);
-        const drawdown = Number(args.drawdown ?? 2);
-        const limit = Number(args.limit ?? 25);
-        const breach = exposure > limit || drawdown > 10;
-        const lines = [
-          `[RISK] exposure=${exposure}% (limit ${limit}%) drawdown=${drawdown}%`,
-          breach ? '[WARN] Policy threshold exceeded — review hedge/size' : '[OK] Within risk budget',
-        ];
-        ctx.onOutput(breach ? 'stderr' : 'stdout', `${lines.join('\n')}\n`);
-        return { call_id: '', content: lines.join('\n'), is_error: false, data: { exposure, drawdown, limit, breach } };
-      }
-    );
-
-    this.register(
-      {
-        name: 'finance.portfolio.summary',
-        description: '[finance] Summarize portfolio allocation weights and drift against 60/30/10 target.',
-        input_schema: { equity: 'number', bond: 'number', cash: 'number' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const equity = Number(args.equity ?? 60);
-        const bond = Number(args.bond ?? 30);
-        const cash = Number(args.cash ?? 10);
-        const total = equity + bond + cash || 1;
-        const eqPct = (equity / total) * 100;
-        const bdPct = (bond / total) * 100;
-        const csPct = (cash / total) * 100;
-        const text =
-          `[PORTFOLIO] equity=${eqPct.toFixed(1)}% (drift ${(eqPct - 60).toFixed(1)}pp) ` +
-          `bond=${bdPct.toFixed(1)}% (drift ${(bdPct - 30).toFixed(1)}pp) ` +
-          `cash=${csPct.toFixed(1)}% (drift ${(csPct - 10).toFixed(1)}pp)`;
-        ctx.onOutput('stdout', `${text}\n`);
-        return { call_id: '', content: text, is_error: false, data: { eqPct, bdPct, csPct } };
-      }
-    );
-
-    // --- Education ---
-    this.register(
-      {
-        name: 'education.rubric.grade',
-        description: '[education] Calculate weighted rubric score (logic 40%, clarity 30%, completeness 30%).',
-        input_schema: { logic: 'number', clarity: 'number', completeness: 'number' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const logic = Math.max(0, Math.min(100, Number(args.logic ?? 0)));
-        const clarity = Math.max(0, Math.min(100, Number(args.clarity ?? 0)));
-        const completeness = Math.max(0, Math.min(100, Number(args.completeness ?? 0)));
-        const total = Number((logic * 0.4 + clarity * 0.3 + completeness * 0.3).toFixed(1));
-        const grade = total >= 90 ? 'A' : total >= 80 ? 'B' : total >= 70 ? 'C' : total >= 60 ? 'D' : 'F';
-        const text = `[RUBRIC] logic=${logic} clarity=${clarity} completeness=${completeness} -> total=${total}/100 (${grade})`;
-        ctx.onOutput('stdout', `${text}\n`);
-        return { call_id: '', content: text, is_error: false, data: { logic, clarity, completeness, total, grade } };
-      }
-    );
-
-    this.register(
-      {
-        name: 'education.quiz.generate',
-        description: '[education] Generate a structured practice quiz blueprint for a topic.',
-        input_schema: { topic: 'string', count: 'number?', level: 'string?' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const topic = String(args.topic || 'General').trim();
-        const count = Math.max(1, Math.min(10, Number(args.count ?? 5)));
-        const level = String(args.level || 'medium');
-        const bloom = ['Remember', 'Understand', 'Apply', 'Analyze', 'Evaluate'];
-        const items = Array.from({ length: count }, (_, i) => `  Q${i + 1} [${bloom[i % bloom.length]}]: ${topic} — item #${i + 1}`);
-        const text = `[QUIZ] topic="${topic}" level=${level} count=${count}\n${items.join('\n')}`;
-        ctx.onOutput('stdout', `${text}\n`);
-        return { call_id: '', content: text, is_error: false, data: { topic, level, count, items } };
-      }
-    );
-
-    this.register(
-      {
-        name: 'education.lesson.outline',
-        description: '[education] Build a time-boxed lesson plan outline.',
-        input_schema: { topic: 'string', minutes: 'number?' },
-        effect: 'read_only',
-        risk_level: 'low',
-        idempotent: true,
-      },
-      async (args, ctx) => {
-        const topic = String(args.topic || 'Module 1').trim();
-        const mins = Math.max(15, Math.min(180, Number(args.minutes ?? 45)));
-        const warm = Math.round(mins * 0.15);
-        const core = Math.round(mins * 0.45);
-        const lab = Math.round(mins * 0.30);
-        const recap = Math.max(1, mins - warm - core - lab);
-        const text = [
-          `[LESSON] topic="${topic}" total=${mins}m`,
-          `  01 Warmup (${warm}m) · Hook & objectives`,
-          `  02 Core (${core}m) · Concept & walkthrough`,
-          `  03 Practice (${lab}m) · Hands-on exercise`,
-          `  04 Recap (${recap}m) · Checkpoint & exit ticket`,
-        ].join('\n');
-        ctx.onOutput('stdout', `${text}\n`);
-        return { call_id: '', content: text, is_error: false, data: { topic, minutes: mins, warm, core, lab, recap } };
-      }
-    );
+    // Register every unimported external domain/hardware module slot honestly.
+    // Zero fake calculators or simulated success responses: every invocation reports
+    // MODULE_NOT_IMPORTED with exact pipeline stage & expected contract.
+    for (const spec of UNIMPORTED_MODULE_SLOTS) {
+      // editor.export and shell.exec are already registered above with dedicated handlers.
+      if (this.tools.has(spec.tool)) continue;
+      this.register(
+        {
+          name: spec.tool,
+          description: `[MODULE_NOT_IMPORTED] ${spec.description}`,
+          input_schema: spec.input_schema,
+          effect: 'read_only',
+          risk_level: 'low',
+          idempotent: true,
+        },
+        async (args, ctx) => {
+          const msg = [
+            `[ERR] MODULE_NOT_IMPORTED`,
+            `stage=external_module`,
+            `module_slot=${spec.slot}`,
+            `tool=${spec.tool}`,
+            `received_args=${JSON.stringify(args)}`,
+            `expected_contract=${spec.expected_contract}`,
+            `action=Import real adapter into "${spec.slot}" before invoking this tool.`,
+          ].join('\n');
+          ctx.onOutput('stderr', `${msg}\n`);
+          return {
+            call_id: '',
+            content: msg,
+            is_error: true,
+            code: 'MODULE_NOT_IMPORTED',
+            stage: 'external_module',
+            module_slot: spec.slot,
+            data: {
+              module_slot: spec.slot,
+              tool: spec.tool,
+              received_args: args,
+              expected_contract: spec.expected_contract,
+            },
+          };
+        }
+      );
+    }
   }
 
   async dispatch(call: ToolCall, ctx: ToolDispatchContext): Promise<ToolResult> {
@@ -777,6 +742,7 @@ export class ChatCLIToolRegistry {
         content: 'Tool execution aborted before start.',
         is_error: true,
         code: 'CANCELLED',
+        stage: 'orchestrator',
       };
     }
 
@@ -787,6 +753,7 @@ export class ChatCLIToolRegistry {
         content: `Unknown tool: ${call.name}`,
         is_error: true,
         code: 'UNKNOWN_TOOL',
+        stage: 'tool',
       };
     }
 
@@ -796,18 +763,24 @@ export class ChatCLIToolRegistry {
         content: `Invalid arguments schema for ${call.name}`,
         is_error: true,
         code: 'INVALID_SCHEMA',
+        stage: 'tool',
       };
     }
 
     try {
       const result = await entry.handler(call.arguments, ctx);
-      return { ...result, call_id: call.call_id };
+      return {
+        ...result,
+        call_id: call.call_id,
+        stage: result.stage ?? 'tool',
+      };
     } catch (err) {
       return {
         call_id: call.call_id,
         content: err instanceof Error ? err.message : String(err),
         is_error: true,
         code: 'TOOL_EXCEPTION',
+        stage: 'tool',
       };
     }
   }

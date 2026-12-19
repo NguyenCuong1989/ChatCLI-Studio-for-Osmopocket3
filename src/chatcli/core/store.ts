@@ -552,7 +552,7 @@ export class ChatCLIStore {
   transitionTurn(
     turn_id: string,
     state: TurnState,
-    extra?: { error?: { code: TurnRecord['error'] extends undefined ? never : NonNullable<TurnRecord['error']>['code']; message: string }; usage?: Usage; iterations?: number }
+    extra?: { error?: NonNullable<TurnRecord['error']>; usage?: Usage; iterations?: number }
   ): CommitResult<TurnRecord> {
     return this.runTransaction(() => {
       const turn = this.data.turns[turn_id];
@@ -758,6 +758,12 @@ export class ChatCLIStore {
         role: 'tool',
         content: result.content,
         tool_call_id: call.call_id,
+        tool_name: call.name,
+        is_error: result.is_error,
+        error_code: result.code,
+        stage: result.stage,
+        module_slot: result.module_slot,
+        raw_data: result.data,
         turn_id,
         timestamp: now,
       });
@@ -770,6 +776,8 @@ export class ChatCLIStore {
           tool_name: call.name,
           is_error: result.is_error,
           code: result.code ?? null,
+          stage: result.stage ?? null,
+          module_slot: result.module_slot ?? null,
           content: result.content,
         },
       });

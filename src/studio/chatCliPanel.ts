@@ -35,14 +35,26 @@ const HISTORY_KEY = 'chatcli_cmd_history_v1';
 interface RenderedMsg {
   key: string;
   role: 'user' | 'assistant' | 'system' | 'tool';
+  kind?: 'action' | 'plan';
+  turnId?: string;
+  callId?: string;
+  toolName?: string;
+  commandLine?: string;
+  stepStatus?: 'running' | 'completed' | 'failed';
   text: string;
   meta?: string;
   timestamp: string;
   channel?: 'stdout' | 'stderr';
+  stdout?: string;
+  stderr?: string;
   isError?: boolean;
   isFallback?: boolean;
+  errorCode?: string;
+  stage?: string;
+  moduleSlot?: string;
   rawDetail?: string;
   autoOpen?: boolean;
+  planSnapshot?: Plan;
 }
 
 interface TermLine {
@@ -74,6 +86,112 @@ function esc(value: unknown): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+const TERM_ICON_SVG = `<svg class="cli-step-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M4.75 6.25L7 8l-2.25 1.75M8.25 9.75h3"/></svg>`;
+const CHEVRON_SVG = `<svg class="cli-step-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>`;
+
+function formatCommandPill(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'shell.exec') {
+    const cmd = String(args.command || '').trim();
+    return cmd ? `bash -lc ${cmd}` : 'shell.exec';
+  }
+  const keys = Object.keys(args || {});
+  if (keys.length === 0) return toolName;
+  const compact = keys
+    .map((k) => {
+      const v = args[k];
+      return `${k}=${typeof v === 'string' && v.includes(' ') ? `"${v}"` : JSON.stringify(v)}`;
+    })
+    .join(' ');
+  return `${toolName} ${compact}`;
+}
+
+function describeStepAction(
+  toolName: string,
+  args: Record<string, unknown>,
+  status: 'running' | 'completed' | 'failed'
+): string {
+  const prefix = status === 'running' ? 'Đang' : status === 'failed' ? 'Lỗi khi' : 'Đã';
+  const baseMap: Record<string, string> = {
+    'modules.list': 'phân tích cấu trúc module & kiến trúc hệ thống',
+    'diagnostics.scan': 'kiểm tra sức khỏe runtime và rà soát lỗi',
+    'studio.inspect': 'kiểm tra trạng thái studio hiện tại',
+    'fs.list': 'liệt kê tệp trong workspace ảo',
+    'fs.read': `đọc tệp ${String(args.path || '')}`.trim(),
+    'fs.write': `ghi nội dung tệp ${String(args.path || '')}`.trim(),
+    'shell.exec': `thực thi lệnh ${String(args.command || 'shell').slice(0, 40)}`,
+    'system.stop': 'dừng khẩn cấp tác vụ đang chạy',
+    'camera.connect': args.connected === false ? 'ngắt kết nối 3D rig' : 'kết nối 3D rig',
+    'camera.hardware_sync': 'đồng bộ SDK phần cứng camera',
+    'camera.record.start': 'bắt đầu ghi hình',
+    'camera.record.stop': 'dừng ghi hình',
+    'camera.snapshot': 'chụp ảnh từ cảm biến',
+    'camera.set_zoom': `chỉnh mức zoom ${args.zoom ?? ''}x`.trim(),
+    'camera.set_iso': `cập nhật ISO ${args.iso ?? ''}`.trim(),
+    'camera.set_ev': `điều chỉnh phơi sáng EV ${args.ev ?? ''}`.trim(),
+    'camera.set_wb': `chỉnh cân bằng trắng ${args.kelvin ? `${args.kelvin}K` : String(args.wbMode || '')}`.trim(),
+    'camera.set_resolution_fps': `cập nhật độ phân giải ${String(args.resolution || '')} ${args.fps ? `${args.fps}fps` : ''}`.trim(),
+    'camera.gimbal.mode': `đổi chế độ gimbal sang ${String(args.mode || '')}`.trim(),
+    'camera.gimbal.joystick': 'điều khiển góc quay gimbal',
+    'camera.gimbal.recenter': 'căn giữa gimbal về gốc',
+    'editor.media.import': 'nhập media vào timeline',
+    'editor.clip.select': 'chọn clip trên timeline',
+    'editor.clip.split': 'cắt đôi clip tại vị trí hiện tại',
+    'editor.clip.speed': `chỉnh tốc độ clip ${args.speed ?? ''}x`.trim(),
+    'editor.playback.seek': `tua playhead tới ${args.time ?? ''}s`.trim(),
+    'editor.audio.adjust': `điều chỉnh âm lượng ${args.volume ?? ''}%`.trim(),
+    'editor.text.add': `thêm lớp chữ "${String(args.content || '').slice(0, 28)}"`,
+    'editor.color.grade': 'áp dụng chỉnh màu timeline',
+    'editor.export': `xuất tệp ${String(args.resolution || '')} ${String(args.format || '')}`.trim(),
+    'healthcare.vitals.check': 'gọi adapter sinh hiệu FHIR/EHR',
+    'healthcare.triage.score': 'gọi module phân loại cấp cứu ESI',
+    'healthcare.dicom.inspect': 'gọi parser ảnh DICOM',
+    'finance.ledger.audit': 'gọi API sổ cái ERP/SQL',
+    'finance.risk.evaluate': 'gọi engine rủi ro thị trường',
+    'finance.portfolio.summary': 'gọi dịch vụ danh mục đầu tư',
+    'education.rubric.grade': 'gọi LMS rubric chấm điểm',
+    'education.quiz.generate': 'gọi kho câu hỏi đánh giá',
+    'education.lesson.outline': 'gọi API giáo án LMS',
+    'workspace.switch_domain': `đổi domain sang ${String(args.domain || '')}`.trim(),
+    'workspace.set_theme': `đổi giao diện ${String(args.theme || 'toggle')}`.trim(),
+    'workspace.switch_tab': `mở công cụ trái "${String(args.tab || '')}"`,
+    'workspace.set_right_tab': `chuyển tab phải sang "${String(args.tab || '')}"`,
+    'workspace.set_modal': args.open === false ? 'đóng modal Capabilities/API' : `mở modal ${String(args.tab || 'registry')}`,
+    'workspace.toggle_grid': 'bật/tắt lưới khung hình',
+    'workspace.toggle_controls': args.collapsed ? 'thu gọn thanh điều khiển' : 'mở rộng thanh điều khiển',
+    'workspace.switch_viewport': `đổi viewport sang "${String(args.mode || '')}"`,
+    'workspace.set_preview_surface': `đổi preview sang "${String(args.surface || '')}"`,
+    'workspace.configure_api': `cấu hình API chế độ ${String(args.mode || '')}`.trim(),
+  };
+  const body = baseMap[toolName] || `gọi công cụ ${toolName}`;
+  return `${prefix} ${body}`;
+}
+
+function highlightOutputLines(raw: string, isStderr = false): string {
+  const escaped = esc(raw);
+  if (isStderr) {
+    return escaped
+      .split('\n')
+      .map((line) => `<span class="cli-tok-err">${line}</span>`)
+      .join('\n');
+  }
+  return escaped
+    .split('\n')
+    .map((line) => {
+      if (/^\[ERR\]|^Error:|\bFAIL\b|MODULE_NOT_IMPORTED|NOT_CONNECTED/i.test(line.trim())) {
+        return `<span class="cli-tok-err">${line}</span>`;
+      }
+      return line
+        .replace(/(\[(?:ARCH|CAPS|FS|OK|PASS|DONE|READY)\])/g, '<span class="cli-tok-tag-ok">$1</span>')
+        .replace(/(\[(?:DIAG|PLAN|INFO|FALLBACK|WARN|RATE_LIMIT|SLOTS|MISSING)\])/g, '<span class="cli-tok-tag-info">$1</span>')
+        .replace(/((?:stage|module_slot|code)=[a-zA-Z0-9_.\-/]+)/g, '<span class="cli-tok-key">$1</span>')
+        .replace(/(&quot;[a-zA-Z0-9_.\-]+&quot;)(\s*:)/g, '<span class="cli-tok-key">$1</span>$2')
+        .replace(/(:\s*)(&quot;[^&]*&quot;)/g, '$1<span class="cli-tok-str">$2</span>')
+        .replace(/(:\s*)(true|false|null)\b/g, '$1<span class="cli-tok-bool">$2</span>')
+        .replace(/(:\s*)(-?\d+(?:\.\d+)?)\b/g, '$1<span class="cli-tok-num">$2</span>');
+    })
+    .join('\n');
 }
 
 function loadCmdHistory(): string[] {
@@ -139,6 +257,9 @@ export class ChatCLIPanel {
   private historyDraftStash = '';
   private acItems: AcItem[] = [];
   private acIndex = 0;
+  private isNearBottom = true;
+  private openStepKeys = new Set<string>();
+  private argsByCallId = new Map<string, Record<string, unknown>>();
 
   constructor(
     core: ChatCLICore,
@@ -243,6 +364,9 @@ export class ChatCLIPanel {
     this.lastUserTaskText = '';
     this.taskMarkdownPreview = '';
     this.focusTaskTurnId = undefined;
+    this.isNearBottom = true;
+    this.openStepKeys.clear();
+    this.argsByCallId.clear();
 
     // Exact replay from seq 0 using Core subscribeEvents handoff
     this.unsubEvents = this.core.subscribeEvents(session_id, 0, (ev) => {
@@ -337,16 +461,36 @@ export class ChatCLIPanel {
         });
       }
     } else if (ev.type === 'tool.started') {
-      this.activeToolName = String(ev.payload.tool_name || '');
-      this.activeToolEffect = String(ev.payload.effect || '');
-      this.pushMsg({
-        key: `ts_${ev.seq}`,
-        role: 'tool',
-        timestamp: ts,
-        text: `START ${this.activeToolName} [${this.activeToolEffect}]`,
-        meta: `seq ${ev.seq}`,
-      });
+      const callId = String(ev.payload.call_id || '');
+      const toolName = String(ev.payload.tool_name || '');
+      const args = (ev.payload.arguments && typeof ev.payload.arguments === 'object'
+        ? (ev.payload.arguments as Record<string, unknown>)
+        : {});
+      const effect = String(ev.payload.effect || '');
+      this.activeToolName = toolName;
+      this.activeToolEffect = effect;
+      if (callId) this.argsByCallId.set(callId, args);
+
+      // Hide raw plan.update tool row; plan.updated renders the live TASK.md checklist card
+      if (toolName !== 'plan.update') {
+        this.pushMsg({
+          key: callId ? `step_${callId}` : `ts_${ev.seq}`,
+          role: 'tool',
+          kind: 'action',
+          turnId: ev.turn_id,
+          callId,
+          toolName,
+          commandLine: formatCommandPill(toolName, args),
+          stepStatus: 'running',
+          timestamp: ts,
+          text: describeStepAction(toolName, args, 'running'),
+          meta: effect,
+          stdout: '',
+          stderr: '',
+        });
+      }
     } else if (ev.type === 'tool.completed') {
+      const callId = String(ev.payload.call_id || '');
       const isErr = Boolean(ev.payload.is_error);
       const toolName = String(ev.payload.tool_name || '');
       const fullContent = String(ev.payload.content || '').trimEnd();
@@ -354,25 +498,65 @@ export class ChatCLIPanel {
         this.activeToolName = '';
         this.activeToolEffect = '';
       }
-      const autoOpen =
-        isErr ||
-        toolName === 'modules.list' ||
-        toolName === 'diagnostics.scan' ||
-        toolName === 'shell.exec' ||
-        fullContent.length <= 240;
-      this.pushMsg({
-        key: `tc_${ev.seq}`,
-        role: 'tool',
-        timestamp: ts,
-        text: `${isErr ? 'ERR' : 'OK'} ${toolName}`,
-        rawDetail: fullContent || undefined,
-        isError: isErr,
-        autoOpen,
-        meta: `${isErr ? String(ev.payload.code || 'error') : 'ok'} · seq ${ev.seq}`,
-      });
+      if (toolName === 'plan.update') {
+        // Rendered via plan.updated live card
+      } else {
+        const args = (callId && this.argsByCallId.get(callId)) || {};
+        const stepStatus: 'completed' | 'failed' = isErr ? 'failed' : 'completed';
+        const existingStep = this.messages.find(
+          (m) => m.kind === 'action' && ((callId && m.callId === callId) || (!m.callId && m.toolName === toolName && m.stepStatus === 'running'))
+        );
+        const errCode = ev.payload.code ? String(ev.payload.code) : '';
+        const stage = ev.payload.stage ? String(ev.payload.stage) : '';
+        const moduleSlot = ev.payload.module_slot ? String(ev.payload.module_slot) : '';
+        const metaParts = [
+          stage ? `stage=${stage}` : '',
+          isErr ? errCode || 'err' : 'ok',
+          moduleSlot ? `slot=${moduleSlot}` : '',
+          `seq ${ev.seq}`,
+        ].filter(Boolean);
+        const shouldAutoOpen = isErr || toolName === 'modules.list' || toolName === 'diagnostics.scan';
+        if (existingStep) {
+          existingStep.stepStatus = stepStatus;
+          existingStep.isError = isErr;
+          existingStep.errorCode = errCode || undefined;
+          existingStep.stage = stage || undefined;
+          existingStep.moduleSlot = moduleSlot || undefined;
+          existingStep.text = describeStepAction(toolName, args, stepStatus);
+          existingStep.rawDetail = fullContent || existingStep.rawDetail;
+          existingStep.meta = metaParts.join(' · ');
+          if (shouldAutoOpen) {
+            existingStep.autoOpen = true;
+            this.openStepKeys.add(existingStep.key);
+          }
+        } else {
+          const key = callId ? `step_${callId}` : `tc_${ev.seq}`;
+          if (shouldAutoOpen) this.openStepKeys.add(key);
+          this.pushMsg({
+            key,
+            role: 'tool',
+            kind: 'action',
+            turnId: ev.turn_id,
+            callId,
+            toolName,
+            commandLine: formatCommandPill(toolName, args),
+            stepStatus,
+            timestamp: ts,
+            text: describeStepAction(toolName, args, stepStatus),
+            rawDetail: fullContent || undefined,
+            isError: isErr,
+            errorCode: errCode || undefined,
+            stage: stage || undefined,
+            moduleSlot: moduleSlot || undefined,
+            autoOpen: shouldAutoOpen,
+            meta: metaParts.join(' · '),
+          });
+        }
+      }
     } else if (ev.type === 'tool.output') {
       const channel = ev.payload.channel === 'stderr' ? 'stderr' : 'stdout';
       const chunk = String(ev.payload.chunk || '');
+      const callId = String(ev.payload.call_id || '');
       this.terminalLines.push({
         channel,
         text: chunk,
@@ -386,20 +570,56 @@ export class ChatCLIPanel {
       }
       const trimmed = chunk.trimEnd();
       if (trimmed) {
-        this.pushMsg({
-          key: `to_${ev.seq}`,
-          role: 'tool',
-          channel,
-          isError: channel === 'stderr',
-          timestamp: ts,
-          text: trimmed,
-          meta: `${channel} · seq ${ev.seq}`,
-        });
+        const targetStep = [...this.messages]
+          .reverse()
+          .find(
+            (m) =>
+              m.kind === 'action' &&
+              ((callId && m.callId === callId) || m.stepStatus === 'running')
+          );
+        if (targetStep) {
+          if (channel === 'stderr') {
+            targetStep.stderr = targetStep.stderr ? `${targetStep.stderr}\n${trimmed}` : trimmed;
+            targetStep.isError = true;
+          } else {
+            targetStep.stdout = targetStep.stdout ? `${targetStep.stdout}\n${trimmed}` : trimmed;
+          }
+          targetStep.channel = targetStep.stderr ? 'stderr' : 'stdout';
+        } else {
+          this.pushMsg({
+            key: `to_${ev.seq}`,
+            role: 'tool',
+            channel,
+            isError: channel === 'stderr',
+            timestamp: ts,
+            text: trimmed,
+            meta: `${channel} · seq ${ev.seq}`,
+          });
+        }
       }
     } else if (ev.type === 'plan.updated') {
-      this.latestPlan = ev.payload as unknown as Plan;
+      const plan = ev.payload as unknown as Plan;
+      this.latestPlan = plan;
       if (this.activeSubTab !== 'plan') {
         this.planUpdatedFlag = true;
+      }
+      const existingPlanMsg = [...this.messages]
+        .reverse()
+        .find((m) => m.kind === 'plan' && m.turnId === ev.turn_id);
+      if (existingPlanMsg) {
+        existingPlanMsg.planSnapshot = plan;
+        existingPlanMsg.meta = `seq ${ev.seq}`;
+      } else {
+        this.pushMsg({
+          key: `plan_${ev.turn_id}_${ev.seq}`,
+          role: 'assistant',
+          kind: 'plan',
+          turnId: ev.turn_id,
+          timestamp: ts,
+          text: 'TASK.md',
+          meta: `seq ${ev.seq}`,
+          planSnapshot: plan,
+        });
       }
     } else if (ev.type === 'attachment.created') {
       this.pushMsg({
@@ -563,11 +783,11 @@ export class ChatCLIPanel {
   private getFilteredMessages(): RenderedMsg[] {
     if (this.logFilter === 'all') return this.messages;
     return this.messages.filter((m) => {
-      if (this.logFilter === 'stdout') return m.channel === 'stdout';
-      if (this.logFilter === 'stderr') return m.channel === 'stderr';
-      if (this.logFilter === 'tool') return m.role === 'tool' && !m.channel;
+      if (this.logFilter === 'stdout') return m.channel === 'stdout' || Boolean(m.stdout);
+      if (this.logFilter === 'stderr') return m.channel === 'stderr' || Boolean(m.stderr);
+      if (this.logFilter === 'tool') return m.role === 'tool' && (m.kind === 'action' || !m.channel);
       if (this.logFilter === 'proto') return m.role === 'assistant' || m.role === 'user';
-      if (this.logFilter === 'err') return Boolean(m.isError) || m.channel === 'stderr';
+      if (this.logFilter === 'err') return Boolean(m.isError) || m.channel === 'stderr' || Boolean(m.stderr);
       return true;
     });
   }
@@ -698,7 +918,7 @@ export class ChatCLIPanel {
     else this.renderConfigView(body);
 
     if (wasInputFocused && this.activeSubTab === 'chat') {
-      const inp = this.host.querySelector<HTMLInputElement>('#cli-composer-input');
+      const inp = this.host.querySelector<HTMLTextAreaElement>('#cli-composer-input');
       if (inp) {
         inp.focus();
         if (selStart !== null) inp.setSelectionRange(selStart, selStart);
@@ -740,9 +960,9 @@ export class ChatCLIPanel {
 
     const filterCounts: Record<LogFilter, number> = {
       all: this.messages.length,
-      stdout: this.messages.filter((m) => m.channel === 'stdout').length,
-      stderr: this.messages.filter((m) => m.channel === 'stderr').length,
-      tool: this.messages.filter((m) => m.role === 'tool' && !m.channel).length,
+      stdout: this.messages.filter((m) => m.channel === 'stdout' || Boolean(m.stdout)).length,
+      stderr: this.messages.filter((m) => m.channel === 'stderr' || Boolean(m.stderr)).length,
+      tool: this.messages.filter((m) => m.role === 'tool' && (m.kind === 'action' || !m.channel)).length,
       proto: this.messages.filter((m) => m.role === 'assistant' || m.role === 'user').length,
       err: errCount,
     };
@@ -782,17 +1002,20 @@ export class ChatCLIPanel {
 
         <!-- 3. STREAM (+ OPTIONAL SIDE-BY-SIDE TERMINAL) -->
         <div class="cli-panes ${this.splitTerm ? 'is-split' : ''}">
-          <div class="chat-messages" id="cli-thread">
-            ${
-              filtered.length === 0
-                ? `<div class="chat-msg system mono">${
-                    this.messages.length === 0
-                      ? `Console ready (${esc(bp.label)}). Input: intent, /tool args, !shell, or TASK.md lines. ↑/↓ history · / autocomplete.`
-                      : `No entries match filter "${esc(this.logFilter)}".`
-                  }</div>`
-                : filtered.map((m) => this.renderConsoleEntry(m)).join('')
-            }
-            ${this.streamingText ? `<div id="cli-stream-bubble" class="chat-msg cli-proto-msg">${esc(this.streamingText)}</div>` : ''}
+          <div class="cli-thread-wrap">
+            <div class="chat-messages cli-trace-stream" id="cli-thread">
+              ${
+                filtered.length === 0
+                  ? `<div class="chat-msg system mono">${
+                      this.messages.length === 0
+                        ? `Sẵn sàng (${esc(bp.label)}). Nhập yêu cầu, dán TASK.md (- [ ] ...), /tool args, hoặc !shell.`
+                        : `Không có mục nào khớp bộ lọc "${esc(this.logFilter)}".`
+                    }</div>`
+                  : filtered.map((m) => this.renderConsoleEntry(m)).join('')
+              }
+              ${this.streamingText ? `<div id="cli-stream-bubble" class="chat-msg cli-proto-msg">${esc(this.streamingText)}</div>` : ''}
+            </div>
+            <button type="button" id="cli-scroll-down" class="cli-scroll-down-btn ${this.isNearBottom ? 'hidden' : ''}" title="Xuống cuối" aria-label="Scroll to bottom">↓</button>
           </div>
           ${
             this.splitTerm
@@ -832,7 +1055,7 @@ export class ChatCLIPanel {
             .join('')}
         </div>
 
-        <!-- 5. COMPOSER WITH SLASH / BANG AUTOCOMPLETE & HISTORY -->
+        <!-- 5. COMPOSER WITH SLASH / BANG AUTOCOMPLETE, MULTI-LINE TASK.MD & HISTORY -->
         <div class="cli-composer-wrap">
           <div class="cli-ac-popup ${this.acItems.length > 0 ? '' : 'hidden'}" id="cli-ac-popup" role="listbox">
             ${this.acItems
@@ -842,22 +1065,56 @@ export class ChatCLIPanel {
               )
               .join('')}
           </div>
-          <div class="chat-input-row">
+          <div class="cli-composer-pill">
             <input id="cli-file-input" type="file" class="hidden" />
-            <button type="button" id="cli-attach-btn" class="btn btn-sm" title="Attach file ref">+</button>
-            <input id="cli-composer-input" class="input mono" type="text" autocomplete="off" placeholder="Command / intent / /tool / !shell (↑↓ history)" value="${esc(this.draftText)}" />
+            <button type="button" id="cli-attach-btn" class="cli-composer-icon-btn" title="Attach file ref">+</button>
+            <textarea id="cli-composer-input" class="cli-composer-textarea" rows="1" placeholder="Nhập yêu cầu hoặc dán TASK.md… (Shift+Enter xuống dòng)">${esc(this.draftText)}</textarea>
             ${
               running
-                ? `<button type="button" id="cli-abort-btn" class="btn btn-danger btn-sm">Stop</button>`
-                : `<button type="button" id="cli-send-btn" class="btn btn-primary btn-sm">Send</button>`
+                ? `<button type="button" id="cli-abort-btn" class="cli-composer-stop-btn" title="Dừng">■</button>`
+                : `<button type="button" id="cli-send-btn" class="cli-composer-send-btn" title="Gửi">↑</button>`
             }
           </div>
         </div>
       </div>
     `;
 
-    const thread = body.querySelector('#cli-thread');
-    if (thread) thread.scrollTop = thread.scrollHeight;
+    const thread = body.querySelector<HTMLElement>('#cli-thread');
+    const scrollDownBtn = body.querySelector<HTMLButtonElement>('#cli-scroll-down');
+    if (thread) {
+      if (this.isNearBottom) thread.scrollTop = thread.scrollHeight;
+      thread.addEventListener('scroll', () => {
+        const dist = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+        this.isNearBottom = dist < 60;
+        scrollDownBtn?.classList.toggle('hidden', this.isNearBottom);
+      });
+    }
+    scrollDownBtn?.addEventListener('click', () => {
+      if (!thread) return;
+      this.isNearBottom = true;
+      thread.scrollTo({ top: thread.scrollHeight, behavior: 'smooth' });
+      scrollDownBtn.classList.add('hidden');
+    });
+
+    // Persist expanded/collapsed state of action step rows across live event renders
+    body.querySelectorAll<HTMLDetailsElement>('.cli-step-details[data-step-key]').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        const key = det.dataset.stepKey || '';
+        if (!key) return;
+        if (det.open) this.openStepKeys.add(key);
+        else this.openStepKeys.delete(key);
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-open-taskmd]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeSubTab = 'spec';
+        this.focusTaskTurnId = btn.dataset.openTaskmd || undefined;
+        void this.refreshTaskMarkdown();
+        this.render();
+      });
+    });
+
     const splitTerm = body.querySelector('#cli-split-term-out');
     if (splitTerm) splitTerm.scrollTop = splitTerm.scrollHeight;
 
@@ -890,8 +1147,15 @@ export class ChatCLIPanel {
       this.render();
     });
 
-    const inp = body.querySelector<HTMLInputElement>('#cli-composer-input');
+    const inp = body.querySelector<HTMLTextAreaElement>('#cli-composer-input');
     const popup = body.querySelector<HTMLElement>('#cli-ac-popup');
+
+    const autoGrow = () => {
+      if (!inp) return;
+      inp.style.height = 'auto';
+      inp.style.height = `${Math.min(120, Math.max(24, inp.scrollHeight))}px`;
+    };
+    autoGrow();
 
     const refreshAcDom = () => {
       if (!popup) return;
@@ -915,6 +1179,7 @@ export class ChatCLIPanel {
           const val = b.dataset.acInsert || '';
           this.draftText = val.startsWith('/') ? `${val} ` : val;
           if (inp) inp.value = this.draftText;
+          autoGrow();
           this.acItems = [];
           popup.classList.add('hidden');
           inp?.focus();
@@ -928,6 +1193,7 @@ export class ChatCLIPanel {
         const val = b.dataset.acInsert || '';
         this.draftText = val.startsWith('/') ? `${val} ` : val;
         if (inp) inp.value = this.draftText;
+        autoGrow();
         this.acItems = [];
         popup.classList.add('hidden');
         inp?.focus();
@@ -935,8 +1201,9 @@ export class ChatCLIPanel {
     });
 
     inp?.addEventListener('input', (e) => {
-      this.draftText = (e.target as HTMLInputElement).value;
+      this.draftText = (e.target as HTMLTextAreaElement).value;
       this.historyIdx = -1;
+      autoGrow();
       refreshAcDom();
 
       let strip = body.querySelector<HTMLElement>('.cli-match-strip');
@@ -983,6 +1250,7 @@ export class ChatCLIPanel {
           if (chosen) {
             this.draftText = chosen.insert.startsWith('/') ? `${chosen.insert} ` : chosen.insert;
             inp.value = this.draftText;
+            autoGrow();
             this.acItems = [];
             refreshAcDom();
           }
@@ -994,14 +1262,15 @@ export class ChatCLIPanel {
           popup?.classList.add('hidden');
           return;
         }
-      } else {
-        // Command history arrows (Up / Down)
+      } else if (!this.draftText.includes('\n')) {
+        // Command history arrows (Up / Down) on single-line composer
         if (e.key === 'ArrowUp' && this.cmdHistory.length > 0) {
           e.preventDefault();
           if (this.historyIdx === -1) this.historyDraftStash = this.draftText;
           this.historyIdx = Math.min(this.cmdHistory.length - 1, this.historyIdx + 1);
           this.draftText = this.cmdHistory[this.historyIdx];
           inp.value = this.draftText;
+          autoGrow();
           inp.setSelectionRange(this.draftText.length, this.draftText.length);
           return;
         }
@@ -1010,12 +1279,13 @@ export class ChatCLIPanel {
           this.historyIdx -= 1;
           this.draftText = this.historyIdx === -1 ? this.historyDraftStash : this.cmdHistory[this.historyIdx];
           inp.value = this.draftText;
+          autoGrow();
           inp.setSelectionRange(this.draftText.length, this.draftText.length);
           return;
         }
       }
 
-      if (e.key === 'Enter' && !running) {
+      if (e.key === 'Enter' && !e.shiftKey && !running) {
         e.preventDefault();
         void this.handleSubmit();
       }
@@ -1040,50 +1310,124 @@ export class ChatCLIPanel {
 
   private renderConsoleEntry(m: RenderedMsg): string {
     if (m.role === 'user') {
+      const lines = m.text.split('\n');
+      const isLong = lines.length > 4 || m.text.length > 220;
+      if (isLong) {
+        const preview = `${lines.slice(0, 3).join('\n').slice(0, 180)}…`;
+        return `
+          <div class="cli-user-bubble">
+            <details class="cli-user-details">
+              <summary class="cli-user-summary">
+                <div class="cli-user-text">${esc(preview)}</div>
+                <span class="cli-user-expand">Xem toàn bộ tin nhắn</span>
+              </summary>
+              <pre class="cli-user-full">${esc(m.text)}</pre>
+            </details>
+            ${m.meta ? `<div class="cli-user-meta">${esc(m.meta)}</div>` : ''}
+          </div>
+        `;
+      }
       return `
-        <div class="chat-msg cli-user-prompt">
-          <div><span class="cli-prompt-sig">&gt;</span> ${esc(m.text)}</div>
-          ${m.meta ? `<div class="chat-msg-tool">${esc(m.meta)}</div>` : ''}
+        <div class="cli-user-bubble">
+          <div class="cli-user-text">${esc(m.text)}</div>
+          ${m.meta ? `<div class="cli-user-meta">${esc(m.meta)}</div>` : ''}
         </div>
       `;
     }
-    if (m.role === 'assistant') {
+
+    if (m.kind === 'plan' && m.planSnapshot) {
+      const tasks = m.planSnapshot.tasks;
+      const doneCount = tasks.filter((t) => t.status === 'completed').length;
+      const failCount = tasks.filter((t) => t.status === 'failed').length;
+      const pct = tasks.length > 0 ? Math.round((doneCount / tasks.length) * 100) : 0;
       return `
-        <div class="chat-msg cli-proto-msg ${m.isFallback ? 'is-fallback' : ''}">
-          <div>${esc(m.text)}</div>
-          ${m.meta ? `<div class="chat-msg-tool">${esc(m.meta)}</div>` : ''}
+        <div class="cli-task-card">
+          <div class="cli-task-head">
+            <span class="cli-task-title">TASK.md · Tiến độ tác vụ</span>
+            <span class="cli-task-count">${doneCount}/${tasks.length} hoàn thành${failCount > 0 ? ` · ${failCount} lỗi` : ''}</span>
+            <button type="button" class="cli-inline-link" data-open-taskmd="${esc(m.turnId || '')}">Xem file</button>
+          </div>
+          <div class="cli-task-bar"><span style="width:${pct}%;"></span></div>
+          <div class="cli-task-list">
+            ${tasks
+              .map((t) => {
+                const glyph =
+                  t.status === 'completed'
+                    ? '✓'
+                    : t.status === 'failed'
+                      ? '✕'
+                      : t.status === 'in_progress'
+                        ? '●'
+                        : '○';
+                return `
+                  <div class="cli-task-item is-${esc(t.status)}">
+                    <span class="cli-task-glyph">${glyph}</span>
+                    <span class="cli-task-desc">${esc(t.description)}${t.result ? `<span class="mono" style="display:block;font-size:10px;opacity:0.75;margin-top:1px;">${esc(t.result)}</span>` : ''}</span>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
         </div>
       `;
     }
-    if (m.role === 'tool' && m.channel) {
+
+    if (m.kind === 'action') {
+      const isOpen = this.openStepKeys.has(m.key);
+      const isRunning = m.stepStatus === 'running';
+      const isFailed = m.stepStatus === 'failed' || m.isError;
+      const outBody = [m.stdout, m.rawDetail && m.rawDetail !== m.stdout ? m.rawDetail : '']
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      const errBody = (m.stderr || '').trim();
+      const hasOutput = Boolean(outBody || errBody);
+
       return `
-        <div class="cli-inline-log ${m.channel === 'stderr' ? 'stderr' : 'stdout'}">
-          <pre class="cli-tool-pre">${esc(m.text)}</pre>
-          ${m.meta ? `<div class="chat-msg-tool">${esc(m.meta)}</div>` : ''}
-        </div>
-      `;
-    }
-    if (m.role === 'tool' && m.rawDetail) {
-      return `
-        <div class="chat-msg cli-tool-msg ${m.isError ? 'is-error' : ''}">
-          <details class="cli-tool-details" ${m.autoOpen ? 'open' : ''}>
-            <summary class="cli-tool-summary">
-              <span>${esc(m.text)}</span>
-              ${m.meta ? `<span class="cli-tool-meta">${esc(m.meta)}</span>` : ''}
+        <div class="cli-step-row ${isRunning ? 'is-running' : isFailed ? 'is-error' : 'is-done'}">
+          <details class="cli-step-details" data-step-key="${esc(m.key)}" ${isOpen ? 'open' : ''}>
+            <summary class="cli-step-summary">
+              <span class="cli-step-icon">${isRunning ? '<span class="cli-step-spinner"></span>' : TERM_ICON_SVG}</span>
+              <span class="cli-step-label">${esc(m.text)}</span>
+              ${CHEVRON_SVG}
             </summary>
-            <pre class="cli-tool-pre">${esc(m.rawDetail)}</pre>
+            <div class="cli-step-expand">
+              ${m.commandLine ? `<div class="cli-step-cmd-pill">${esc(m.commandLine)}</div>` : ''}
+              ${
+                hasOutput
+                  ? `
+                <div class="cli-step-output-card">
+                  <div class="cli-step-output-head">
+                    <span>đầu ra</span>
+                    ${m.meta ? `<span class="cli-step-output-meta">${esc(m.meta)}</span>` : ''}
+                  </div>
+                  <pre class="cli-step-output-pre">${outBody ? highlightOutputLines(outBody, false) : ''}${outBody && errBody ? '\n' : ''}${errBody ? highlightOutputLines(errBody, true) : ''}</pre>
+                </div>`
+                  : `<div class="cli-step-output-empty">${isRunning ? 'Đang chờ đầu ra…' : 'Hoàn tất (không có stdout).'}</div>`
+              }
+            </div>
           </details>
         </div>
       `;
     }
-    if (m.role === 'tool') {
+
+    if (m.role === 'assistant') {
       return `
-        <div class="chat-msg cli-tool-msg ${m.isError ? 'is-error' : ''}">
+        <div class="cli-narrative-msg ${m.isFallback ? 'is-fallback' : ''}">
           <div>${esc(m.text)}</div>
-          ${m.meta ? `<div class="chat-msg-tool">${esc(m.meta)}</div>` : ''}
         </div>
       `;
     }
+
+    if (m.role === 'tool' && m.channel) {
+      return `
+        <div class="cli-step-output-card ${m.channel === 'stderr' ? 'is-stderr' : ''}">
+          <div class="cli-step-output-head"><span>${m.channel === 'stderr' ? 'lỗi' : 'đầu ra'}</span></div>
+          <pre class="cli-step-output-pre">${highlightOutputLines(m.text, m.channel === 'stderr')}</pre>
+        </div>
+      `;
+    }
+
     return `
       <div class="chat-msg system ${m.isError ? 'cli-sys-err' : ''}">
         <div>${esc(m.text)}</div>

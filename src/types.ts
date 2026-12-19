@@ -3,7 +3,7 @@ export type DomainId = 'media' | 'healthcare' | 'finance' | 'education';
 export type LeftTabId = 'media' | 'edit' | 'effects' | 'audio' | 'text' | 'color';
 export type ViewportMode = 'camera' | 'editing' | 'livestream';
 export type PreviewSurface = '3d-rig' | 'live-feed' | 'split';
-export type RightTabId = 'inspector' | 'trace' | 'chat';
+export type RightTabId = 'inspector' | 'trace' | 'chat' | 'workspace';
 export type CameraMode = 'photo' | 'video';
 export type GimbalMode = 'Follow' | 'Tilt Locked' | 'FPV';
 export type SignalSource = 'ui' | 'agent' | 'keyboard' | 'api';
@@ -133,9 +133,14 @@ export interface ApiClientConfig {
   timeoutMs: number;
 }
 
+export type ModalTabId = 'registry' | 'blueprint' | 'adapter';
+
 export interface WorkspaceState {
   domain: DomainId;
   activeTab: LeftTabId;
+  rightTab: RightTabId;
+  modalOpen: boolean;
+  modalTab: ModalTabId;
   viewportMode: ViewportMode;
   previewSurface: PreviewSurface;
   inspectorContext: 'camera' | 'clip' | 'export' | 'capability';
@@ -171,6 +176,9 @@ export interface TraceEntry {
   input: Record<string, unknown>;
   output?: unknown;
   error?: string;
+  errorCode?: string;
+  stage?: string;
+  moduleSlot?: string;
   status: 'verified' | 'failed';
   durationMs: number;
 }
@@ -184,7 +192,6 @@ export interface CapabilityDefinition {
   inputSchema: Record<string, string>;
   outputSchema: Record<string, string>;
   hardwareSupported: boolean;
-  sampleInput?: Record<string, unknown>;
   handler: (input: Record<string, unknown>) => unknown;
 }
 
@@ -197,7 +204,6 @@ export interface CapabilityMeta {
   inputSchema: Record<string, string>;
   outputSchema: Record<string, string>;
   hardwareSupported: boolean;
-  sampleInput?: Record<string, unknown>;
   uiAvailable: boolean;
   apiAvailable: boolean;
   handlerImplemented: boolean;
@@ -216,6 +222,9 @@ export interface CapabilityOutcome {
   capabilityId: string;
   result?: unknown;
   error?: string;
+  errorCode?: string;
+  stage?: string;
+  moduleSlot?: string;
   state: StudioState;
   trace: TraceEntry;
 }

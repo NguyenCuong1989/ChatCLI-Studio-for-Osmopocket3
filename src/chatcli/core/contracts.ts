@@ -12,6 +12,13 @@ export type TaskStatus = 'pending' | 'in_progress' | 'completed' | 'failed';
 export type ProviderId = 'local' | 'openai' | 'anthropic' | 'google';
 export type RiskLevel = 'low' | 'medium' | 'high';
 
+export type PipelineStage =
+  | 'orchestrator'
+  | 'llm'
+  | 'tool'
+  | 'ui_bridge'
+  | 'external_module';
+
 export type ErrorCode =
   | 'SESSION_BUSY'
   | 'INVALID_CONTINUE'
@@ -20,6 +27,8 @@ export type ErrorCode =
   | 'INVALID_SCHEMA'
   | 'UNKNOWN_TOOL'
   | 'TOOL_EXCEPTION'
+  | 'MODULE_NOT_IMPORTED'
+  | 'NOT_CONNECTED'
   | 'CANCELLED'
   | 'ATTACHMENT_INVALID'
   | 'NOT_FOUND'
@@ -48,6 +57,8 @@ export interface ToolResult {
   content: string;
   is_error: boolean;
   code?: ErrorCode;
+  stage?: PipelineStage;
+  module_slot?: string;
   data?: unknown;
 }
 
@@ -86,6 +97,12 @@ export interface MessageRecord {
   content: string;
   blocks?: CanonicalContentBlock[];
   tool_call_id?: string;
+  tool_name?: string;
+  is_error?: boolean;
+  error_code?: ErrorCode;
+  stage?: PipelineStage;
+  module_slot?: string;
+  raw_data?: unknown;
   tool_calls?: ToolCall[];
   turn_id?: string;
   timestamp: string;
@@ -225,7 +242,7 @@ export interface TurnRecord {
   response: string;
   usage: Usage;
   iterations: number;
-  error?: { code: ErrorCode; message: string };
+  error?: { code: ErrorCode; message: string; stage?: PipelineStage };
   created_at: string;
   updated_at: string;
 }
@@ -252,7 +269,7 @@ export interface TurnResult {
   response: string;
   execution_results: ToolResult[];
   usage: Usage;
-  error?: { code: ErrorCode; message: string };
+  error?: { code: ErrorCode; message: string; stage?: PipelineStage };
 }
 
 export interface AbortResult {

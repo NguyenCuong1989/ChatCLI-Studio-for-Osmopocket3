@@ -6,13 +6,27 @@ import type {
   DomainId,
   GimbalMode,
   LeftTabId,
+  ModalTabId,
   PreviewSurface,
+  RightTabId,
   SignalSource,
   StudioState,
   ThemeMode,
   TraceEntry,
   ViewportMode,
 } from '../types.ts';
+
+class CapabilityError extends Error {
+  errorCode: string;
+  stage: string;
+  moduleSlot?: string;
+  constructor(message: string, opts: { errorCode: string; stage: string; moduleSlot?: string }) {
+    super(message);
+    this.errorCode = opts.errorCode;
+    this.stage = opts.stage;
+    this.moduleSlot = opts.moduleSlot;
+  }
+}
 
 interface RuntimeMeta {
   lastExecutedAt: string | null;
@@ -51,7 +65,11 @@ export class StudioCapabilityEngine {
             ...base,
             ...parsed,
             project: { ...base.project, ...parsed.project },
-            workspace: { ...base.workspace, ...parsed.workspace },
+            workspace: {
+              ...base.workspace,
+              ...parsed.workspace,
+              modalOpen: false,
+            },
             camera: {
               ...base.camera,
               ...parsed.camera,
@@ -236,11 +254,16 @@ export class StudioCapabilityEngine {
       return { ok: true, capabilityId, result, state: this.state, trace };
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
+      const capErr = err instanceof CapabilityError ? err : null;
+      const errorCode = capErr?.errorCode;
+      const stage = capErr?.stage ?? 'ui_bridge';
+      const moduleSlot = capErr?.moduleSlot;
       meta.lastExecutedAt = new Date().toISOString();
       meta.lastStatus = 'failed';
       meta.executionCount += 1;
       meta.lastError = errorMsg;
       this.runtimeMeta.set(capabilityId, meta);
+      this.persist();
 
       const trace: TraceEntry = {
         id: this.uuid(),
@@ -250,11 +273,23 @@ export class StudioCapabilityEngine {
         input,
         status: 'failed',
         error: errorMsg,
+        errorCode,
+        stage,
+        moduleSlot,
         durationMs: Math.max(1, Math.round(performance.now() - started)),
       };
       this.recordTrace(trace);
       this.notify(trace);
-      return { ok: false, capabilityId, error: errorMsg, state: this.state, trace };
+      return {
+        ok: false,
+        capabilityId,
+        error: errorMsg,
+        errorCode,
+        stage,
+        moduleSlot,
+        state: this.state,
+        trace,
+      };
     }
   }
 
@@ -325,7 +360,6 @@ export class StudioCapabilityEngine {
         inputSchema: { domain: 'media | healthcare | finance | education' },
         outputSchema: { domain: 'string', projectName: 'string' },
         hardwareSupported: false,
-        sampleInput: { domain: 'healthcare' },
         handler: (input) => {
           const domain = String(input.domain || 'media') as DomainId;
           if (!DOMAIN_BLUEPRINTS[domain]) throw new Error(`Invalid domain: ${domain}`);
@@ -348,7 +382,6 @@ export class StudioCapabilityEngine {
         inputSchema: { theme: 'dark | light' },
         outputSchema: { theme: 'string' },
         hardwareSupported: false,
-        sampleInput: { theme: 'dark' },
         handler: (input) => {
           const next: ThemeMode =
             input.theme === 'dark' || input.theme === 'light'
@@ -369,7 +402,6 @@ export class StudioCapabilityEngine {
         inputSchema: { tab: 'media | edit | effects | audio | text | color' },
         outputSchema: { activeTab: 'string' },
         hardwareSupported: false,
-        sampleInput: { tab: 'color' },
         handler: (input) => {
           const valid: LeftTabId[] = ['media', 'edit', 'effects', 'audio', 'text', 'color'];
           const tab = String(input.tab || 'media') as LeftTabId;
@@ -387,7 +419,6 @@ export class StudioCapabilityEngine {
         inputSchema: { mode: 'camera | editing | livestream' },
         outputSchema: { viewportMode: 'string', inspectorContext: 'string' },
         hardwareSupported: false,
-        sampleInput: { mode: 'editing' },
         handler: (input) => {
           const valid: ViewportMode[] = ['camera', 'editing', 'livestream'];
           const mode = String(input.mode || 'camera') as ViewportMode;
@@ -410,7 +441,6 @@ export class StudioCapabilityEngine {
         inputSchema: { surface: '3d-rig | live-feed | split' },
         outputSchema: { previewSurface: 'string' },
         hardwareSupported: false,
-        sampleInput: { surface: 'split' },
         handler: (input) => {
           const valid: PreviewSurface[] = ['3d-rig', 'live-feed', 'split'];
           const surface = String(input.surface || '3d-rig') as PreviewSurface;
@@ -452,11 +482,46 @@ export class StudioCapabilityEngine {
         },
       },
       {
+        id: 'workspace.set_right_tab',
+        name: 'Switch Right Panel Tab',
+        group: 'workspace',
+        context: 'system',
+        description: 'Switches the right panel between ChatCLI, Workspace, Inspector, and API Trace.',
+        inputSchema: { tab: 'chat | workspace | inspector | trace' },
+        outputSchema: { rightTab: 'string' },
+        hardwareSupported: false,
+        handler: (input) => {
+          const valid: RightTabId[] = ['chat', 'workspace', 'inspector', 'trace'];
+          const tab = String(input.tab || 'chat') as RightTabId;
+          if (!valid.includes(tab)) throw new Error(`Invalid right tab: ${tab}`);
+          this.state.workspace.rightTab = tab;
+          return { rightTab: tab };
+        },
+      },
+      {
+        id: 'workspace.set_modal',
+        name: 'Open / Close Capability Modal',
+        group: 'workspace',
+        context: 'system',
+        description: 'Opens or closes the Capability Registry / Blueprint / API Adapter modal.',
+        inputSchema: { open: 'boolean', tab: 'registry | blueprint | adapter?' },
+        outputSchema: { modalOpen: 'boolean', modalTab: 'string' },
+        hardwareSupported: false,
+        handler: (input) => {
+          const open = typeof input.open === 'boolean' ? input.open : !this.state.workspace.modalOpen;
+          this.state.workspace.modalOpen = open;
+          if (input.tab === 'registry' || input.tab === 'blueprint' || input.tab === 'adapter') {
+            this.state.workspace.modalTab = input.tab as ModalTabId;
+          }
+          return { modalOpen: this.state.workspace.modalOpen, modalTab: this.state.workspace.modalTab };
+        },
+      },
+      {
         id: 'workspace.configure_api',
         name: 'Configure External API Adapter',
         group: 'workspace',
         context: 'system',
-        description: 'Points ChatCLI-Studio to a production REST endpoint or returns to local simulator.',
+        description: 'Saves endpoint configuration for future external REST adapter import (no remote client is imported yet).',
         inputSchema: { mode: 'local | remote', baseUrl: 'string', apiKeyHeader: 'string' },
         outputSchema: { apiConfig: 'object' },
         hardwareSupported: false,
@@ -470,6 +535,12 @@ export class StudioCapabilityEngine {
           if (typeof input.apiKeyHeader === 'string' && input.apiKeyHeader.trim()) {
             this.state.apiConfig.apiKeyHeader = input.apiKeyHeader.trim();
           }
+          if (this.state.apiConfig.mode === 'remote') {
+            throw new CapabilityError(
+              `Saved remote config (${this.state.apiConfig.baseUrl}), but adapters/remote-rest is not imported yet.`,
+              { errorCode: 'NOT_CONNECTED', stage: 'external_module', moduleSlot: 'adapters/remote-rest' }
+            );
+          }
           return { apiConfig: { ...this.state.apiConfig } };
         },
       },
@@ -477,10 +548,10 @@ export class StudioCapabilityEngine {
       // CAMERA & GIMBAL
       {
         id: 'camera.connect',
-        name: 'Connect / Disconnect Device',
+        name: 'Connect / Disconnect 3D Rig',
         group: 'camera',
         context: 'live',
-        description: 'Toggles active connection state for the primary domain device.',
+        description: 'Toggles the in-app 3D rig state (physical USB/BLE hardware SDK is not imported yet).',
         inputSchema: { connected: 'boolean' },
         outputSchema: { connected: 'boolean', deviceName: 'string' },
         hardwareSupported: true,
@@ -506,7 +577,6 @@ export class StudioCapabilityEngine {
         inputSchema: { mode: 'photo | video' },
         outputSchema: { mode: 'string' },
         hardwareSupported: true,
-        sampleInput: { mode: 'video' },
         handler: (input) => {
           if (!this.state.camera.connected) throw new Error('Device is disconnected');
           const mode = input.mode === 'photo' ? 'photo' : 'video';
@@ -590,7 +660,6 @@ export class StudioCapabilityEngine {
         inputSchema: { resolution: '1080p | 2.7K | 4K', fps: '24 | 30 | 60 | 120' },
         outputSchema: { resolution: 'string', fps: 'number' },
         hardwareSupported: true,
-        sampleInput: { resolution: '4K', fps: 60 },
         handler: (input) => {
           if (!this.state.camera.connected) throw new Error('Device is disconnected');
           if (input.resolution === '1080p' || input.resolution === '2.7K' || input.resolution === '4K') {
@@ -612,7 +681,6 @@ export class StudioCapabilityEngine {
         inputSchema: { zoom: 'number (1.0 - 4.0)' },
         outputSchema: { zoom: 'number' },
         hardwareSupported: true,
-        sampleInput: { zoom: 2.0 },
         handler: (input) => {
           const z = Math.min(4.0, Math.max(1.0, Number(input.zoom ?? 1.0)));
           this.state.camera.zoom = Number(z.toFixed(1));
@@ -644,7 +712,6 @@ export class StudioCapabilityEngine {
         inputSchema: { mode: 'Follow | Tilt Locked | FPV' },
         outputSchema: { mode: 'string' },
         hardwareSupported: true,
-        sampleInput: { mode: 'FPV' },
         handler: (input) => {
           if (!this.state.camera.connected) throw new Error('Device is disconnected');
           const mode = String(input.mode || 'Follow') as GimbalMode;
@@ -664,7 +731,6 @@ export class StudioCapabilityEngine {
         inputSchema: { panDelta: 'number', tiltDelta: 'number' },
         outputSchema: { pan: 'number', tilt: 'number' },
         hardwareSupported: true,
-        sampleInput: { panDelta: 10, tiltDelta: 5 },
         handler: (input) => {
           if (!this.state.camera.connected) throw new Error('Device is disconnected');
           this.state.camera.gimbal.pan = Math.max(
@@ -689,7 +755,6 @@ export class StudioCapabilityEngine {
         inputSchema: { iso: 'number', exposureMode: 'auto | manual' },
         outputSchema: { iso: 'number', exposureMode: 'string' },
         hardwareSupported: true,
-        sampleInput: { iso: 800, exposureMode: 'manual' },
         handler: (input) => {
           if (input.exposureMode === 'auto' || input.exposureMode === 'manual') {
             this.state.camera.exposureMode = input.exposureMode;
@@ -709,7 +774,6 @@ export class StudioCapabilityEngine {
         inputSchema: { ev: 'number (-2.0 to +2.0)' },
         outputSchema: { ev: 'number' },
         hardwareSupported: true,
-        sampleInput: { ev: 0.3 },
         handler: (input) => {
           this.state.camera.ev = Math.max(-2.0, Math.min(2.0, Number(input.ev ?? 0)));
           return { ev: this.state.camera.ev };
@@ -724,7 +788,6 @@ export class StudioCapabilityEngine {
         inputSchema: { wbMode: 'auto | manual', kelvin: 'number' },
         outputSchema: { wbMode: 'string', kelvin: 'number' },
         hardwareSupported: true,
-        sampleInput: { wbMode: 'manual', kelvin: 5200 },
         handler: (input) => {
           if (input.wbMode === 'auto' || input.wbMode === 'manual') {
             this.state.camera.wbMode = input.wbMode;
@@ -744,7 +807,6 @@ export class StudioCapabilityEngine {
         inputSchema: { smooth: 'number', brighten: 'number', sharpness: 'number' },
         outputSchema: { liveImage: 'object' },
         hardwareSupported: true,
-        sampleInput: { smooth: 40, brighten: 25 },
         handler: (input) => {
           const allowed = ['smooth', 'brighten', 'slim', 'eyes', 'darkCircles', 'sharpness', 'noiseReduction'] as const;
           for (const key of allowed) {
@@ -827,7 +889,6 @@ export class StudioCapabilityEngine {
         inputSchema: { time: 'number' },
         outputSchema: { playhead: 'number' },
         hardwareSupported: false,
-        sampleInput: { time: 4.5 },
         handler: (input) => {
           const max = this.getTimelineDuration();
           this.state.timeline.playhead = Math.max(0, Math.min(max, Number(input.time ?? 0)));
@@ -893,7 +954,6 @@ export class StudioCapabilityEngine {
         inputSchema: { clipId: 'string', speed: 'number' },
         outputSchema: { speed: 'number' },
         hardwareSupported: false,
-        sampleInput: { speed: 1.5 },
         handler: (input) => {
           const id = String(input.clipId || this.state.timeline.selectedClipId || '');
           const clip = this.state.timeline.clips.find((c) => c.id === id);
@@ -928,7 +988,6 @@ export class StudioCapabilityEngine {
         inputSchema: { clipId: 'string', filter: 'string' },
         outputSchema: { filter: 'string' },
         hardwareSupported: false,
-        sampleInput: { filter: 'Warm Cinematic' },
         handler: (input) => {
           const id = String(input.clipId || this.state.timeline.selectedClipId || '');
           const clip = this.state.timeline.clips.find((c) => c.id === id);
@@ -947,7 +1006,6 @@ export class StudioCapabilityEngine {
         inputSchema: { clipId: 'string', volume: 'number (0 - 200)' },
         outputSchema: { volume: 'number' },
         hardwareSupported: false,
-        sampleInput: { volume: 80 },
         handler: (input) => {
           const id = String(input.clipId || this.state.timeline.selectedClipId || '');
           const clip = this.state.timeline.clips.find((c) => c.id === id);
@@ -965,7 +1023,6 @@ export class StudioCapabilityEngine {
         inputSchema: { content: 'string', style: 'string' },
         outputSchema: { text: 'object' },
         hardwareSupported: false,
-        sampleInput: { content: 'Key Highlight', style: 'Minimalist Sans' },
         handler: (input) => {
           const text = {
             id: `txt_${Date.now().toString().slice(-4)}`,
@@ -993,7 +1050,6 @@ export class StudioCapabilityEngine {
         },
         outputSchema: { color: 'object' },
         hardwareSupported: false,
-        sampleInput: { exposure: 10, contrast: 15, saturation: 8 },
         handler: (input) => {
           const id = String(input.clipId || this.state.timeline.selectedClipId || '');
           const clip = this.state.timeline.clips.find((c) => c.id === id);
@@ -1012,27 +1068,35 @@ export class StudioCapabilityEngine {
         name: 'Export Deliverable',
         group: 'export',
         context: 'post',
-        description: 'Packages the active timeline/session into a deliverable output job.',
+        description: '[MODULE_NOT_IMPORTED] Requires encoders/ffmpeg-webcodecs adapter to encode real deliverables.',
         inputSchema: { resolution: 'string', fps: 'number', format: 'string', bitrate: 'string' },
         outputSchema: { exportJob: 'object' },
         hardwareSupported: false,
-        sampleInput: { resolution: '4K', fps: 60, format: 'MP4', bitrate: '50 Mbps' },
         handler: (input) => {
-          const jobId = `exp_${Date.now().toString().slice(-5)}`;
           const format = String(input.format || this.state.exportJob.format);
+          const resolution = String(input.resolution || this.state.exportJob.resolution);
+          const fps = Number(input.fps || this.state.exportJob.fps);
+          const bitrate = String(input.bitrate || this.state.exportJob.bitrate);
           this.state.exportJob = {
-            id: jobId,
-            status: 'completed',
-            progress: 100,
-            resolution: String(input.resolution || this.state.exportJob.resolution),
-            fps: Number(input.fps || this.state.exportJob.fps),
+            id: `exp_${Date.now().toString().slice(-5)}`,
+            status: 'failed',
+            progress: 0,
+            resolution,
+            fps,
             format,
-            bitrate: String(input.bitrate || this.state.exportJob.bitrate),
-            outputPath: `exports/${this.state.project.id}_${jobId}.${format.toLowerCase()}`,
-            completedAt: new Date().toISOString(),
+            bitrate,
+            outputPath: null,
+            completedAt: null,
           };
           this.state.workspace.inspectorContext = 'export';
-          return { exportJob: this.state.exportJob };
+          throw new CapabilityError(
+            `Export ${resolution} ${fps}fps ${format} (${bitrate}) failed: encoder module "encoders/ffmpeg-webcodecs" is not imported.`,
+            {
+              errorCode: 'MODULE_NOT_IMPORTED',
+              stage: 'external_module',
+              moduleSlot: 'encoders/ffmpeg-webcodecs',
+            }
+          );
         },
       },
       {
@@ -1040,7 +1104,7 @@ export class StudioCapabilityEngine {
         name: 'Reset Current Workspace',
         group: 'system',
         context: 'system',
-        description: 'Restores clean default demo data for the active domain template.',
+        description: 'Restores clean initial workspace state for the active domain.',
         inputSchema: {},
         outputSchema: { reset: 'boolean', domain: 'string' },
         hardwareSupported: false,
@@ -1063,7 +1127,6 @@ export class StudioCapabilityEngine {
         inputSchema: { message: 'string' },
         outputSchema: { reply: 'object', toolCall: 'object | null' },
         hardwareSupported: false,
-        sampleInput: { message: 'zoom 2' },
         handler: (input) => {
           const text = String(input.message || '').trim();
           if (!text) throw new Error('Message cannot be empty');

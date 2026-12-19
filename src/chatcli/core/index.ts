@@ -43,6 +43,8 @@ export type {
   DomainQuickCommand,
   DurableEvent,
   EphemeralEvent,
+  ErrorCode,
+  PipelineStage,
   Plan,
   ProviderId,
   SessionDTO,
